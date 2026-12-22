@@ -5,6 +5,7 @@ const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
 const removeImageBg = require('./lib/removeImageBgOriginal');
+const { createVideoRateLimiter, runWithSoftTimeout, sanitizeImageExtension } = require('./lib/botGuards');
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 
@@ -15,79 +16,21 @@ function ensureDataDir() {
 // Load the Discord token from the environment variables
 const token = process.env.DISCORD_BOT_TOKEN;
 
-// Video rate limiting
+// Video rate limiting (keyed by immutable Discord user ID)
 const VIDEO_RATE_LIMIT_PATH = path.join(DATA_DIR, 'videoRateLimitDiscord.json');
 const MAX_VIDEOS_PER_DAY = 10;
+const videoRateLimiter = createVideoRateLimiter({
+  filePath: VIDEO_RATE_LIMIT_PATH,
+  maxVideosPerDay: MAX_VIDEOS_PER_DAY,
+  logPrefix: 'Discord Video Counter',
+});
 
-// Helper to load video rate limit data
-function loadVideoRateLimits() {
-  try {
-    ensureDataDir();
-    if (!fs.existsSync(VIDEO_RATE_LIMIT_PATH)) {
-      fs.writeFileSync(VIDEO_RATE_LIMIT_PATH, JSON.stringify({}, null, 2));
-    }
-    const data = fs.readFileSync(VIDEO_RATE_LIMIT_PATH, 'utf-8');
-    return JSON.parse(data);
-  } catch (error) {
-    console.error('Failed to load video rate limits:', error);
-    return {};
-  }
+function checkVideoRateLimit(userKey) {
+  return videoRateLimiter.check(userKey);
 }
 
-// Helper to save video rate limit data
-function saveVideoRateLimits(limits) {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(VIDEO_RATE_LIMIT_PATH, JSON.stringify(limits, null, 2));
-  } catch (error) {
-    console.error('Failed to save video rate limits:', error);
-  }
-}
-
-// Get current UTC day as a string (YYYY-MM-DD)
-function getCurrentUTCDay() {
-  const now = new Date();
-  return now.toISOString().split('T')[0];
-}
-
-// Check if user can make a video request, returns { allowed: boolean, remaining: number }
-function checkVideoRateLimit(username) {
-  const rateLimits = loadVideoRateLimits();
-  const today = getCurrentUTCDay();
-
-  if (!rateLimits[username]) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  // Reset count if it's a new day
-  if (rateLimits[username].day !== today) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  const remaining = MAX_VIDEOS_PER_DAY - rateLimits[username].count;
-  const allowed = rateLimits[username].count < MAX_VIDEOS_PER_DAY;
-
-  return { allowed, remaining };
-}
-
-// Increment video request count for user
-function incrementVideoCount(username) {
-  const rateLimits = loadVideoRateLimits();
-  const today = getCurrentUTCDay();
-
-  if (!rateLimits[username] || rateLimits[username].day !== today) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  rateLimits[username].count++;
-  saveVideoRateLimits(rateLimits);
-
-  const remaining = MAX_VIDEOS_PER_DAY - rateLimits[username].count;
-
-  // Log the increment with username and current count
-  console.log(`[Discord Video Counter] User: ${username} | Used: ${rateLimits[username].count}/${MAX_VIDEOS_PER_DAY} | Remaining: ${remaining} | Date: ${today}`);
-
-  return remaining;
+function incrementVideoCount(userKey, displayLabel) {
+  return videoRateLimiter.increment(userKey, displayLabel);
 }
 
 /**
@@ -366,9 +309,10 @@ function attachEventListeners(client) {
         return;
       }
 
-      // Check rate limit using username
+      // Check rate limit using immutable Discord user ID
+      const rateLimitKey = `discord:${userId}`;
       const username = message.author.username || `user_${message.author.id}`;
-      const { allowed, remaining } = checkVideoRateLimit(username);
+      const { allowed } = checkVideoRateLimit(rateLimitKey);
 
       if (!allowed) {
         message.channel.send(`You've reached your daily limit of ${MAX_VIDEOS_PER_DAY} videos. Please try again tomorrow (resets at UTC midnight).`);
@@ -376,7 +320,7 @@ function attachEventListeners(client) {
       }
 
       // Increment the count
-      const remainingAfter = incrementVideoCount(username);
+      const remainingAfter = incrementVideoCount(rateLimitKey, username);
 
       // Queue video request
       requestQueue.push({ userId, channel: message.channel, prompt, isVideo: true, username });
@@ -449,7 +393,7 @@ async function handleImageAttachment(message, imageAttachment, userId) {
 
     // Download the image
     const timestamp = Date.now();
-    const ext = imageAttachment.name.split('.').pop() || 'jpg';
+    const ext = sanitizeImageExtension(imageAttachment.name);
     const filePath = path.join(__dirname, 'renders', `discord_img2vid_${timestamp}.${ext}`);
 
     const response = await fetch(imageAttachment.url);
@@ -515,8 +459,9 @@ async function handleImageToVideoPrompt(message, userId, promptOverride = null) 
 
   console.log(`Processing image-to-video for user ${userId} with prompt: "${prompt}"`);
 
-  // Check rate limit
-  const { allowed, remaining } = checkVideoRateLimit(username);
+  // Check rate limit using immutable Discord user ID
+  const rateLimitKey = `discord:${userId}`;
+  const { allowed } = checkVideoRateLimit(rateLimitKey);
 
   if (!allowed) {
     delete userImageContext[userId];
@@ -525,7 +470,7 @@ async function handleImageToVideoPrompt(message, userId, promptOverride = null) 
   }
 
   // Increment counter
-  const remainingAfter = incrementVideoCount(username);
+  const remainingAfter = incrementVideoCount(rateLimitKey, username);
 
   // Mark as processing
   if (userImageContext[userId]) {
@@ -598,7 +543,7 @@ async function processNextRequest(sogni) {
   }
 
   // Wrap main request logic
-  const handleRequest = async () => {
+  const handleRequest = async (state) => {
     // We’ll use the same prompt each attempt if the NSFW filter zeroes out
     const style = 'One big Sticker, thin white outline, cartoon, solid green screen background';
     const negativePrompt =
@@ -610,6 +555,8 @@ async function processNextRequest(sogni) {
     const maxNsfwRetries = 2;
 
     for (let attempt = 1; attempt <= maxNsfwRetries; attempt++) {
+      if (state.isTimedOut()) return;
+
       const result = await sogni.createImageProject({
         tokenType: 'spark',
         network: 'fast',
@@ -625,6 +572,8 @@ async function processNextRequest(sogni) {
         height: 512,
       });
 
+      if (state.isTimedOut()) return;
+
       if (attempt > 1) {
         channel.send(`**Attempt ${attempt}**: Generating...`);
       }
@@ -638,6 +587,8 @@ async function processNextRequest(sogni) {
         break; // we either have images or we’re at final attempt
       }
     }
+
+    if (state.isTimedOut()) return;
 
     // If 0 images returned after all attempts, truly blocked by NSFW
     if (images.length === 0) {
@@ -656,30 +607,32 @@ async function processNextRequest(sogni) {
 
     // For each image, remove background and send to Discord
     for (let i = 0; i < images.length; i++) {
+      if (state.isTimedOut()) return;
       await processImage(images[i], channel, i);
     }
 
-    channel.send('Here you go! Right-click / long press to save them!');
+    if (!state.isTimedOut()) {
+      channel.send('Here you go! Right-click / long press to save them!');
+    }
   };
 
-  try {
-    // Race main request against a 30-second timeout
-    await Promise.race([
-      handleRequest(),
-      new Promise((_, reject) =>
-        setTimeout(() => {
-          reject(new Error('Timeout exceeded: 30s'));
-        }, 30000)
-      ),
-    ]);
-  } catch (error) {
-    console.error('Error or timeout processing request:', error);
-    channel.send('Your request took too long (over 30 seconds) and was canceled. Please try again.');
-  } finally {
-    pendingUsers.delete(userId);
-    isProcessing = false;
-    processNextRequest(sogni);
-  }
+  await runWithSoftTimeout({
+    timeoutMs: 30000,
+    workFn: handleRequest,
+    onTimeout: () => {
+      console.error('Timeout processing Discord sticker request (30s)');
+      channel.send('Your request took too long (over 30 seconds) and was canceled. Please try again.');
+    },
+    onError: (error) => {
+      console.error('Error processing request:', error);
+      channel.send('Your request took too long (over 30 seconds) and was canceled. Please try again.');
+    },
+    onSettled: () => {
+      pendingUsers.delete(userId);
+      isProcessing = false;
+      processNextRequest(sogni);
+    },
+  });
 }
 
 /**
@@ -723,7 +676,7 @@ async function processImage(imageUrl, channel, idx) {
  * Handle video generation request for Discord
  */
 async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = null) {
-  const performVideoGeneration = async () => {
+  const performVideoGeneration = async (state) => {
     // Select the appropriate model based on whether we have an image
     const model = imagePath
       ? 'wan_v2.2-14b-fp8_i2v_lightx2v'  // Image-to-video model (speed variant)
@@ -768,7 +721,9 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       console.log('Using 512x512 for text-to-video (optimized for speed)');
     }
 
+    if (state.isTimedOut()) return;
     const result = await sogni.createVideoProject(projectParams);
+    if (state.isTimedOut()) return;
 
     console.log(`Video project created: ${result.project.id}`);
     const statusMessage = imagePath
@@ -789,6 +744,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
     const videoFilePath = path.join(process.cwd(), 'renders', `discord_video_${Date.now()}.mp4`);
 
     await saveFile(videoFilePath, videoUrl);
+    if (state.isTimedOut()) return;
     console.log(`Saved video to ${videoFilePath}`);
 
     // Send the video as an attachment
@@ -801,37 +757,33 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
     }
   };
 
-  try {
-    // Race video generation against a 6-minute timeout (can take up to 5 minutes)
-    await Promise.race([
-      performVideoGeneration(),
-      new Promise((_, reject) =>
-        setTimeout(() => {
-          reject(new Error('Timeout exceeded: 6 minutes'));
-        }, 360000)
-      ),
-    ]);
-  } catch (error) {
-    console.error('Error or timeout performing video generation:', error);
-
-    if (error.message === 'Timeout exceeded: 6 minutes') {
+  await runWithSoftTimeout({
+    timeoutMs: 360000,
+    workFn: performVideoGeneration,
+    onTimeout: () => {
+      console.error('Timeout performing Discord video generation (6 minutes)');
       channel.send('Your video request took too long (over 6 minutes) and was canceled. Please try again.');
-    } else if (error.message && error.message.includes('Insufficient funds')) {
-      channel.send('Sorry, the bot is out of funds for video generation. Please request a top-up!');
-    } else {
-      channel.send(`Error generating video: ${error.message || 'Unknown error'}. Please try again.`);
-    }
-  } finally {
-    // Clean up image context if this was an image-to-video request
-    if (imagePath && userImageContext[userId]) {
-      delete userImageContext[userId];
-      console.log(`Cleaned up image context for user ${userId}`);
-    }
+    },
+    onError: (error) => {
+      console.error('Error performing video generation:', error);
+      if (error && error.message && error.message.includes('Insufficient funds')) {
+        channel.send('Sorry, the bot is out of funds for video generation. Please request a top-up!');
+      } else {
+        channel.send(`Error generating video: ${(error && error.message) || 'Unknown error'}. Please try again.`);
+      }
+    },
+    onSettled: () => {
+      // Clean up image context if this was an image-to-video request
+      if (imagePath && userImageContext[userId]) {
+        delete userImageContext[userId];
+        console.log(`Cleaned up image context for user ${userId}`);
+      }
 
-    pendingUsers.delete(userId);
-    isProcessing = false;
-    processNextRequest(sogni);
-  }
+      pendingUsers.delete(userId);
+      isProcessing = false;
+      processNextRequest(sogni);
+    },
+  });
 }
 
 module.exports = startDiscordBot;
