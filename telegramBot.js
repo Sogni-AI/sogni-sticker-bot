@@ -7,6 +7,7 @@ const saveFile = require('./lib/saveFile');
 const removeImageBg = require('./lib/removeImageBgOriginal');
 const convertImageToSticker = require('./lib/convertImageToSticker');
 const { backoffDelay, telegramRetryAfterMs, telegramStatus } = require('./lib/backoff');
+const { createVideoRateLimiter, runWithSoftTimeout } = require('./lib/botGuards');
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 const CHANNEL_CONFIG_PATH = path.join(DATA_DIR, 'channelConfig.json');
@@ -17,6 +18,19 @@ function ensureChannelConfigDir() {
 }
 
 const MAX_VIDEOS_PER_DAY = 10;
+const videoRateLimiter = createVideoRateLimiter({
+  filePath: VIDEO_RATE_LIMIT_PATH,
+  maxVideosPerDay: MAX_VIDEOS_PER_DAY,
+  logPrefix: 'Telegram Video Counter',
+});
+
+function checkVideoRateLimit(userKey) {
+  return videoRateLimiter.check(userKey);
+}
+
+function incrementVideoCount(userKey, displayLabel) {
+  return videoRateLimiter.increment(userKey, displayLabel);
+}
 
 // Helper to load config
 function loadChannelConfig() {
@@ -43,74 +57,7 @@ function saveChannelConfig(config) {
   }
 }
 
-// Helper to load video rate limit data
-function loadVideoRateLimits() {
-  try {
-    if (!fs.existsSync(VIDEO_RATE_LIMIT_PATH)) {
-      fs.writeFileSync(VIDEO_RATE_LIMIT_PATH, JSON.stringify({}, null, 2));
-    }
-    const data = fs.readFileSync(VIDEO_RATE_LIMIT_PATH, 'utf-8');
-    return JSON.parse(data);
-  } catch (error) {
-    console.error('Failed to load video rate limits:', error);
-    return {};
-  }
-}
-
-// Helper to save video rate limit data
-function saveVideoRateLimits(limits) {
-  try {
-    fs.writeFileSync(VIDEO_RATE_LIMIT_PATH, JSON.stringify(limits, null, 2));
-  } catch (error) {
-    console.error('Failed to save video rate limits:', error);
-  }
-}
-
-// Get current UTC day as a string (YYYY-MM-DD)
-function getCurrentUTCDay() {
-  const now = new Date();
-  return now.toISOString().split('T')[0];
-}
-
-// Check if user can make a video request, returns { allowed: boolean, remaining: number }
-function checkVideoRateLimit(username) {
-  const rateLimits = loadVideoRateLimits();
-  const today = getCurrentUTCDay();
-
-  if (!rateLimits[username]) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  // Reset count if it's a new day
-  if (rateLimits[username].day !== today) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  const remaining = MAX_VIDEOS_PER_DAY - rateLimits[username].count;
-  const allowed = rateLimits[username].count < MAX_VIDEOS_PER_DAY;
-
-  return { allowed, remaining };
-}
-
-// Increment video request count for user
-function incrementVideoCount(username) {
-  const rateLimits = loadVideoRateLimits();
-  const today = getCurrentUTCDay();
-
-  if (!rateLimits[username] || rateLimits[username].day !== today) {
-    rateLimits[username] = { day: today, count: 0 };
-  }
-
-  rateLimits[username].count++;
-  saveVideoRateLimits(rateLimits);
-
-  const remaining = MAX_VIDEOS_PER_DAY - rateLimits[username].count;
-
-  // Log the increment with username and current count
-  console.log(`[Telegram Video Counter] User: ${username} | Used: ${rateLimits[username].count}/${MAX_VIDEOS_PER_DAY} | Remaining: ${remaining} | Date: ${today}`);
-
-  return remaining;
-}
+// Video rate limiting is managed by lib/botGuards.js keyed by immutable user ID.
 
 /**
  * Process image for video generation
@@ -677,9 +624,10 @@ const startTelegramBot = (sogni) => {
       // Strip out the leading "!video" and get the prompt
       let userPrompt = msg.text.replace(/^!video\b\s*/i, '').trim();
 
-      // Check rate limit using username
+      // Check rate limit using immutable Telegram user ID
+      const rateLimitKey = `tg:${msg.from.id}`;
       const username = msg.from.username || `user_${msg.from.id}`;
-      const { allowed, remaining } = checkVideoRateLimit(username);
+      const { allowed } = checkVideoRateLimit(rateLimitKey);
 
       if (!allowed) {
         bot.sendMessage(
@@ -691,7 +639,7 @@ const startTelegramBot = (sogni) => {
       }
 
       // Increment the count
-      const remainingAfter = incrementVideoCount(username);
+      const remainingAfter = incrementVideoCount(rateLimitKey, username);
 
       // Add to video queue
       videoQueue.push({ msg, prompt: userPrompt, username });
@@ -957,19 +905,21 @@ async function handleImageToVideoRequest(msg, promptOverride = null) {
 
   console.log(`Processing image-to-video for user ${userId} with prompt: "${prompt}"`);
 
-  // Check rate limit
-  if (!checkVideoRateLimit(username, 'telegram')) {
+  // Check rate limit using immutable Telegram user ID
+  const rateLimitKey = `tg:${userId}`;
+  const { allowed } = checkVideoRateLimit(rateLimitKey);
+  if (!allowed) {
     delete userImageContext[userId];
     await bot.sendMessage(
       chatId,
-      '⏸️ You\'ve reached your daily limit of 3 videos. Try again tomorrow!',
+      `⏸️ You've reached your daily limit of ${MAX_VIDEOS_PER_DAY} videos. Try again tomorrow (resets at UTC midnight)!`,
       messageOptions
     );
     return;
   }
 
   // Increment counter
-  incrementVideoCount(username, 'telegram');
+  incrementVideoCount(rateLimitKey, username);
 
   // Mark as processing
   if (userImageContext[userId]) {
@@ -1007,63 +957,52 @@ async function processNextVideo() {
 
   isProcessingVideo = true;
 
-  const { msg, prompt, username, imagePath } = videoQueue.shift();
+  const { msg, prompt, imagePath } = videoQueue.shift();
 
-  await handleVideoRequest(msg, prompt, imagePath);
-
-  // Process next video in queue
-  isProcessingVideo = false;
-  if (videoQueue.length > 0) {
-    processNextVideo();
-  }
+  await handleVideoRequest(msg, prompt, imagePath, () => {
+    isProcessingVideo = false;
+    if (videoQueue.length > 0) {
+      processNextVideo();
+    }
+  });
 }
 
 /**
  * Handle video generation request
  */
-async function handleVideoRequest(msg, prompt, imagePath = null) {
+async function handleVideoRequest(msg, prompt, imagePath = null, onQueueRelease = null) {
   const chatId = msg.chat.id;
   const messageOptions = getThreadMessageOptions(msg);
   const userId = msg.from.id;
 
-  try {
-    // 6-minute timeout for video generation (can take up to 5 minutes)
-    await Promise.race([
-      performVideoGeneration(prompt, msg, messageOptions, imagePath),
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(new Error('Request timed out after 6 minutes'));
-        }, 360000);
-      }),
-    ]);
-
-    // Clean up image context after successful generation
+  const releaseAll = () => {
     if (imagePath && userImageContext[userId]) {
       delete userImageContext[userId];
       console.log(`Cleaned up image context for user ${userId}`);
     }
-  } catch (err) {
-    console.error('Error or timeout while processing video request:', err);
-
-    // Determine if it's a timeout or an actual error with details
-    let errorMessage = 'Sorry, your video request encountered an error. Please try again.';
-
-    if (err.message && err.message.includes('Timeout')) {
-      errorMessage = 'Sorry, your video request took too long. Please try again.';
-    } else if (err.code || err.message) {
-      // Show the actual error to help users understand what went wrong
-      const errorDetail = err.message || JSON.stringify(err);
-      errorMessage = `❌ Video generation failed: ${errorDetail}\n\nPlease try with a different image or prompt.`;
+    if (typeof onQueueRelease === 'function') {
+      onQueueRelease();
     }
+  };
 
-    bot.sendMessage(chatId, errorMessage, messageOptions);
-
-    // Clean up image context even on error
-    if (imagePath && userImageContext[userId]) {
-      delete userImageContext[userId];
-      console.log(`Cleaned up image context for user ${userId} after error`);
-    }
-  }
+  await runWithSoftTimeout({
+    timeoutMs: 360000,
+    workFn: (state) => performVideoGeneration(prompt, msg, messageOptions, imagePath, state),
+    onTimeout: () => {
+      console.error('Timeout while processing Telegram video request (6 minutes)');
+      bot.sendMessage(chatId, 'Sorry, your video request took too long. Please try again.', messageOptions);
+    },
+    onError: (err) => {
+      console.error('Error while processing video request:', err);
+      let errorMessage = 'Sorry, your video request encountered an error. Please try again.';
+      if (err && (err.code || err.message)) {
+        const errorDetail = err.message || JSON.stringify(err);
+        errorMessage = `❌ Video generation failed: ${errorDetail}\n\nPlease try with a different image or prompt.`;
+      }
+      bot.sendMessage(chatId, errorMessage, messageOptions);
+    },
+    onSettled: releaseAll,
+  });
 }
 
 /**
@@ -1239,7 +1178,7 @@ async function processSingleImage(imageUrl, idx, chatId, threadOptions) {
 /**
  * Generate a video using Sogni API
  */
-async function performVideoGeneration(prompt, msg, messageOptions, imagePath = null) {
+async function performVideoGeneration(prompt, msg, messageOptions, imagePath = null, state = { isTimedOut: () => false }) {
   const chatId = msg.chat.id;
 
   try {
@@ -1291,6 +1230,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
     }
 
     const result = await globalSogni.createVideoProject(projectParams);
+    if (state.isTimedOut()) return;
 
     console.log(`Video project created: ${result.project.id}`);
     const statusMessage = imagePath
@@ -1311,6 +1251,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
     const videoFilePath = `renders/telegram_video_${Date.now()}.mp4`;
 
     await saveFile(videoFilePath, videoUrl);
+    if (state.isTimedOut()) return;
     console.log(`Saved video to ${videoFilePath}`);
 
     // Send the video
