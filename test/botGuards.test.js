@@ -7,6 +7,10 @@ const {
   createVideoRateLimiter,
   runWithSoftTimeout,
   sanitizeImageExtension,
+  escapeRegExp,
+  matchesWholeWord,
+  validatePromptWordLists,
+  clampBatchSize,
 } = require('../lib/botGuards');
 
 test('video rate limiter enforces daily cap by immutable key regardless of display label', (t) => {
@@ -97,4 +101,76 @@ test('sanitizeImageExtension strips traversal and unknown extensions', () => {
   assert.equal(sanitizeImageExtension('evil.png/../../pwn'), 'jpg');
   assert.equal(sanitizeImageExtension('payload.sh'), 'jpg');
   assert.equal(sanitizeImageExtension(null), 'jpg');
+});
+
+test('escapeRegExp and validatePromptWordLists safely handle regex metacharacters without throwing', () => {
+  assert.equal(escapeRegExp('c++ (v2) $sogni [a.b]'), 'c\\+\\+ \\(v2\\) \\$sogni \\[a\\.b\\]');
+  assert.equal(matchesWholeWord('I love c++ programming', 'c++'), true);
+  assert.equal(matchesWholeWord('I love c++20', 'c++'), false);
+  assert.equal(matchesWholeWord('buy $sogni now!', '$sogni'), true);
+  assert.equal(matchesWholeWord('fooXbar', 'foo.bar'), false);
+  assert.equal(matchesWholeWord('foo.bar', 'foo.bar'), true);
+
+  const cfg = {
+    whitelist: ['$sogni', 'c++'],
+    blacklist: ['(scam)', 'bad[word]'],
+  };
+
+  assert.deepEqual(validatePromptWordLists(cfg, '!generate cute $sogni mascot'), {
+    isValid: true,
+    hasBlacklistedWords: false,
+    missingWhitelistWords: [],
+  });
+
+  assert.deepEqual(validatePromptWordLists(cfg, '!generate $sogni (scam) coin'), {
+    isValid: false,
+    hasBlacklistedWords: true,
+    missingWhitelistWords: [],
+  });
+
+  assert.deepEqual(validatePromptWordLists(cfg, '!generate random dog'), {
+    isValid: false,
+    hasBlacklistedWords: false,
+    missingWhitelistWords: ['$sogni', 'c++'],
+  });
+});
+
+test('clampBatchSize defaults missing/invalid values and clamps to 1..16', () => {
+  assert.equal(clampBatchSize(undefined, 5), 5);
+  assert.equal(clampBatchSize('', 5), 5);
+  assert.equal(clampBatchSize('not-a-number', 5), 5);
+  assert.equal(clampBatchSize(0, 5), 5);
+  assert.equal(clampBatchSize(-3, 5), 5);
+  assert.equal(clampBatchSize(1, 5), 1);
+  assert.equal(clampBatchSize(8, 5), 8);
+  assert.equal(clampBatchSize(99, 5), 16);
+});
+
+test('telegramBot and discordBot runtime bug fixes stay intact', () => {
+  const tgSource = fs.readFileSync(path.join(__dirname, '..', 'telegramBot.js'), 'utf8');
+  const discordSource = fs.readFileSync(path.join(__dirname, '..', 'discordBot.js'), 'utf8');
+  const indexSource = fs.readFileSync(path.join(__dirname, '..', 'index.js'), 'utf8');
+
+  // Index passes savedUploads: false
+  assert.match(indexSource, /savedUploads:\s*false/);
+
+  // Telegram: no msg.reply crash, uses pendingStickerUsers lock, Wan 2.2 guidance 1 & frames 81
+  assert.doesNotMatch(tgSource, /msg\.reply\(/);
+  assert.match(tgSource, /pendingStickerUsers/);
+  assert.match(tgSource, /frames\s*=\s*81/);
+  assert.match(tgSource, /guidance:\s*1/);
+  assert.doesNotMatch(tgSource, /frames\s*=\s*80/);
+  assert.doesNotMatch(tgSource, /guidance:\s*7/);
+
+  // Discord: checks userImageContext BEFORE !prefix return, caps backoff at 60s, Wan 2.2 guidance 1 & frames 81
+  const ctxCheckIdx = discordSource.indexOf('const pendingContext = userImageContext[userId]');
+  const prefixReturnIdx = discordSource.indexOf('if (!userMessage.startsWith(prefix))');
+  assert.ok(ctxCheckIdx > 0 && prefixReturnIdx > 0 && ctxCheckIdx < prefixReturnIdx);
+  assert.match(discordSource, /maxBackoffMs\s*=\s*60000/);
+  assert.match(discordSource, /Math\.min\(Math\.pow\(2,\s*discordRetryCount\)\s*\*\s*baseDelayMs,\s*maxBackoffMs\)/);
+  assert.match(discordSource, /frames\s*=\s*81/);
+  assert.match(discordSource, /guidance:\s*1/);
+  assert.doesNotMatch(discordSource, /frames\s*=\s*80/);
+  assert.doesNotMatch(discordSource, /guidance:\s*7/);
+  assert.match(discordSource, /contextCleanupTimer/);
 });
