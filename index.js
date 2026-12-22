@@ -73,6 +73,7 @@ async function createSogniClient() {
       network: 'fast',
       restEndpoint: process.env.REST_ENDPOINT,
       socketEndpoint: withSogniSocketAppSource(process.env.SOCKET_ENDPOINT),
+      savedUploads: false,
       autoConnect: false,
     });
 

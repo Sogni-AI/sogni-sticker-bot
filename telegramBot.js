@@ -4,10 +4,21 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
-const removeImageBg = require('./lib/removeImageBgOriginal');
 const convertImageToSticker = require('./lib/convertImageToSticker');
+const {
+  parseStickerPrompt,
+  generateStickerBatch,
+  removeBackgroundForSticker,
+} = require('./lib/stickerModels');
 const { backoffDelay, telegramRetryAfterMs, telegramStatus } = require('./lib/backoff');
-const { createVideoRateLimiter, runWithSoftTimeout } = require('./lib/botGuards');
+const {
+  createVideoRateLimiter,
+  runWithSoftTimeout,
+  escapeRegExp,
+  validatePromptWordLists,
+  clampBatchSize,
+  safeUnlink,
+} = require('./lib/botGuards');
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 const CHANNEL_CONFIG_PATH = path.join(DATA_DIR, 'channelConfig.json');
@@ -164,6 +175,9 @@ bot.getMe().then((info) => {
 // Keep track of each user's last prompt so we can handle "!repeat"
 const userLastPrompt = {};
 
+// Per-user lock for in-flight sticker generations so users cannot stack concurrent batches
+const pendingStickerUsers = new Set();
+
 // Keep track of users waiting to provide video prompts for their uploaded images
 // Structure: { userId: { fileId, filePath, timestamp, chatId } }
 const userImageContext = {};
@@ -195,48 +209,7 @@ async function isChannelAdmin(chatId, userId) {
  *   missingWhitelistWords: array of all required whitelist words if none were found
  */
 function validateMessage(channelId, messageText) {
-  const cfg = channelConfig[channelId];
-  if (!cfg) {
-    // No config => no restrictions
-    return { isValid: true, hasBlacklistedWords: false, missingWhitelistWords: [] };
-  }
-
-  const { whitelist = [], blacklist = [] } = cfg;
-
-  // 1. Check blacklist (any match => fail)
-  for (let blackWord of blacklist) {
-    const regex = new RegExp(`\\b${blackWord}\\b`, 'i'); // whole word
-    if (regex.test(messageText)) {
-      return {
-        isValid: false,
-        hasBlacklistedWords: true,
-        missingWhitelistWords: [],
-      };
-    }
-  }
-
-  // 2. Check whitelist: if there's a whitelist, at least one must appear
-  if (whitelist.length > 0) {
-    let foundOne = false;
-    for (let whiteWord of whitelist) {
-      const regex = new RegExp(`\\b${whiteWord}\\b`, 'i'); // whole word
-      if (regex.test(messageText)) {
-        foundOne = true;
-        break;
-      }
-    }
-    if (!foundOne) {
-      // None of the whitelisted words were found
-      return {
-        isValid: false,
-        hasBlacklistedWords: false,
-        missingWhitelistWords: whitelist,
-      };
-    }
-  }
-
-  // Passed both checks
-  return { isValid: true, hasBlacklistedWords: false, missingWhitelistWords: [] };
+  return validatePromptWordLists(channelConfig[channelId], messageText);
 }
 
 /**
@@ -539,7 +512,7 @@ const startTelegramBot = (sogni) => {
       }
 
       if (botUsername) {
-        const mentionRegex = new RegExp(`@${botUsername.toLowerCase()}`, 'i');
+        const mentionRegex = new RegExp(`@${escapeRegExp(botUsername.toLowerCase())}`, 'i');
         if (mentionRegex.test(userMessage)) {
           bot.sendMessage(
             chatId,
@@ -560,8 +533,7 @@ const startTelegramBot = (sogni) => {
         return;
       }
 
-      bot.sendMessage(chatId, `Generating stickers for: ${lastPrompt} [repeat]`, messageOptions);
-      handleGenerationRequest(msg, lastPrompt);
+      handleGenerationRequest(msg, lastPrompt, { isRepeat: true });
       return;
     }
 
@@ -586,8 +558,6 @@ const startTelegramBot = (sogni) => {
 
       // Strip out the leading "!generate" or "!imagine" and get the prompt
       let userPrompt = msg.text.replace(/^!(generate|imagine)\b\s*/i, '').trim();
-      bot.sendMessage(chatId, `Generating stickers for: ${userPrompt}`, messageOptions);
-
       handleGenerationRequest(msg, userPrompt);
       return;
     }
@@ -730,7 +700,7 @@ const startTelegramBot = (sogni) => {
    * This prevents memory leaks and clears abandoned image uploads
    */
   const CONTEXT_TIMEOUT = 10 * 60 * 1000; // 10 minutes
-  setInterval(() => {
+  const cleanupTimer = setInterval(() => {
     const now = Date.now();
     let cleanedCount = 0;
 
@@ -738,6 +708,7 @@ const startTelegramBot = (sogni) => {
       // Only clean up contexts that aren't currently processing
       if (!context.isProcessing && (now - context.timestamp > CONTEXT_TIMEOUT)) {
         console.log(`Cleaning up stale image context for user ${userId} (age: ${Math.floor((now - context.timestamp) / 1000)}s)`);
+        safeUnlink(context.filePath);
         delete userImageContext[userId];
         cleanedCount++;
       }
@@ -747,6 +718,9 @@ const startTelegramBot = (sogni) => {
       console.log(`Cleaned up ${cleanedCount} stale image context(s)`);
     }
   }, 5 * 60 * 1000); // Run every 5 minutes
+  if (typeof cleanupTimer.unref === 'function') {
+    cleanupTimer.unref();
+  }
 
   console.log('Telegram bot started with image-to-video support!');
 };
@@ -754,17 +728,17 @@ const startTelegramBot = (sogni) => {
 /**
  * Perform the actual generation and sticker processing for a single request.
  */
-async function handleGenerationRequest(msg, prompt) {
+async function handleGenerationRequest(msg, rawPrompt, { isRepeat = false } = {}) {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const messageOptions = getThreadMessageOptions(msg);
 
-  // Store this prompt as the last prompt for the user
-  userLastPrompt[userId] = prompt;
+  const { prompt: promptWithoutFlags, modelKey, explicitFlag } = parseStickerPrompt(rawPrompt);
 
   // Decide how many images to generate based on chat type
   const chatType = msg.chat.type; // "private" | "group" | "supergroup" | "channel"
-  let batchSize = Number(process.env.DEFAULT_BATCH_SIZE);
+  let batchSize = clampBatchSize(process.env.DEFAULT_BATCH_SIZE, 5, 1, 16);
+  let prompt = promptWithoutFlags;
 
   // Force 1 if group / supergroup / channel
   if (chatType === 'group' || chatType === 'supergroup' || chatType === 'channel') {
@@ -775,27 +749,68 @@ async function handleGenerationRequest(msg, prompt) {
   if (chatType === 'private') {
     const match = prompt.match(/\(\d+?\)\s*$/);
     if (match) {
-      let requestedCount = parseInt(match[0].replace(/[()]/g, ''), 10);
-      if (requestedCount > 16) requestedCount = 16; // limit for safety
-      batchSize = requestedCount;
+      const requestedCount = parseInt(match[0].replace(/[()]/g, ''), 10);
+      batchSize = Math.min(16, Math.max(1, Number.isFinite(requestedCount) ? requestedCount : 1));
       prompt = prompt.replace(/\(\d+?\)\s*$/, '').trim();
     }
   }
 
-  try {
-    // 30-second overall timeout to avoid indefinite wait
-    await Promise.race([
-      performGenerationAndSendStickers(prompt, batchSize, msg, messageOptions),
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(new Error('Request timed out after 1 minute'));
-        }, 60000);
-      }),
-    ]);
-  } catch (err) {
-    console.error('Error or timeout while processing generation request:', err);
-    bot.sendMessage(chatId, 'Sorry, your request took too long or encountered an error. Please try again.', messageOptions);
+  if (!prompt) {
+    bot.sendMessage(
+      chatId,
+      'Please provide a prompt. Usage: "!generate <prompt>" or "!imagine <prompt>".',
+      messageOptions
+    );
+    return;
   }
+
+  if (pendingStickerUsers.has(userId)) {
+    bot.sendMessage(
+      chatId,
+      'You already have a pending sticker request. Please wait until it completes.',
+      messageOptions
+    );
+    return;
+  }
+
+  // Store raw prompt (including opt-in model flags / count) for "!repeat"
+  userLastPrompt[userId] = rawPrompt;
+  pendingStickerUsers.add(userId);
+
+  bot.sendMessage(
+    chatId,
+    `Generating stickers for: ${rawPrompt}${isRepeat ? ' [repeat]' : ''}`,
+    messageOptions
+  );
+
+  await runWithSoftTimeout({
+    timeoutMs: 120000,
+    workFn: (state) =>
+      performGenerationAndSendStickers(prompt, batchSize, msg, messageOptions, {
+        modelKey,
+        explicitFlag,
+        state,
+      }),
+    onTimeout: () => {
+      console.error(`Timeout while processing Telegram sticker request for user ${userId} (2 minutes)`);
+      bot.sendMessage(
+        chatId,
+        'Sorry, your sticker request took too long and was canceled. Please try again.',
+        messageOptions
+      );
+    },
+    onError: (err) => {
+      console.error('Error while processing generation request:', err);
+      bot.sendMessage(
+        chatId,
+        'Sorry, your sticker request encountered an error. Please try again.',
+        messageOptions
+      );
+    },
+    onSettled: () => {
+      pendingStickerUsers.delete(userId);
+    },
+  });
 }
 
 /**
@@ -909,6 +924,7 @@ async function handleImageToVideoRequest(msg, promptOverride = null) {
   const rateLimitKey = `tg:${userId}`;
   const { allowed } = checkVideoRateLimit(rateLimitKey);
   if (!allowed) {
+    safeUnlink(context.filePath);
     delete userImageContext[userId];
     await bot.sendMessage(
       chatId,
@@ -976,9 +992,12 @@ async function handleVideoRequest(msg, prompt, imagePath = null, onQueueRelease 
   const userId = msg.from.id;
 
   const releaseAll = () => {
-    if (imagePath && userImageContext[userId]) {
-      delete userImageContext[userId];
-      console.log(`Cleaned up image context for user ${userId}`);
+    if (imagePath) {
+      safeUnlink(imagePath);
+      if (userImageContext[userId]) {
+        delete userImageContext[userId];
+        console.log(`Cleaned up image context for user ${userId}`);
+      }
     }
     if (typeof onQueueRelease === 'function') {
       onQueueRelease();
@@ -1008,57 +1027,46 @@ async function handleVideoRequest(msg, prompt, imagePath = null, onQueueRelease 
 /**
  * Actually talk to Sogni, get images, and process them into stickers.
  */
-async function performGenerationAndSendStickers(prompt, batchSize, msg, messageOptions) {
+async function performGenerationAndSendStickers(
+  prompt,
+  batchSize,
+  msg,
+  messageOptions,
+  { modelKey, explicitFlag = false, state = { isTimedOut: () => false } } = {}
+) {
   const chatId = msg.chat.id;
 
   try {
-    const style = 'One big Sticker, thin white outline, cartoon, solid green screen background';
-    const negativePrompt = 'Pencil, pen, hands, malformation, bad anatomy, bad hands, missing fingers, cropped, low quality, bad quality, jpeg artifacts, watermark';
-    const model = 'flux1-schnell-fp8';
+    const { images } = await generateStickerBatch(globalSogni, {
+      prompt,
+      batchSize,
+      modelKey,
+      explicitFlag,
+      maxNsfwRetries: 2,
+      isTimedOut: () => state.isTimedOut(),
+      onAttempt: ({ attempt, projectId, modelKey: usedModel, receivedCount }) => {
+        console.log(
+          `Project created (attempt ${attempt}, model ${usedModel}): ${projectId} for prompt: "${prompt}". ` +
+            `Received ${receivedCount} images.`
+        );
+      },
+    });
 
-    // Attempt up to 2 times if NSFW filter removes some images
-    const allImages = [];
-    const maxNsfwRetries = 2;
-    for (let attempt = 1; attempt <= maxNsfwRetries; attempt++) {
-      const result = await globalSogni.createImageProject({
-        tokenType: 'spark',
-        network: 'fast',
-        modelId: model,
-        positivePrompt: prompt,
-        negativePrompt: negativePrompt,
-        stylePrompt: style,
-        steps: 4,
-        guidance: 1,
-        numberOfMedia: batchSize,
-        sizePreset: 'custom',
-        width: 512,
-        height: 512,
-      });
+    if (state.isTimedOut()) return;
 
-      const attemptImages = result.imageUrls || [];
-      console.log(
-        `Project created (attempt ${attempt}): ${result.project.id} for prompt: "${prompt}". ` +
-          `Received ${attemptImages.length} images.`
-      );
-
-      if (attemptImages.length > 0) {
-        allImages.push(...attemptImages);
-      }
-      if (allImages.length >= batchSize) {
-        break;
-      }
-    }
-
-    const images = allImages;
     if (images.length === 0) {
-      msg.reply('No images were generated — possibly blocked by the NSFW filter. Please try a safer prompt!', messageOptions);
+      bot.sendMessage(
+        chatId,
+        'No images were generated — possibly blocked by the NSFW filter. Please try a safer prompt!',
+        messageOptions
+      );
       return;
     }
 
     if (images.length < batchSize) {
       const removedCount = batchSize - images.length;
       bot.sendMessage(
-        msg.chat.id,
+        chatId,
         `We generated ${images.length} out of ${batchSize} image(s). ` +
           `${removedCount} was removed by the NSFW filter.`,
         messageOptions
@@ -1067,29 +1075,37 @@ async function performGenerationAndSendStickers(prompt, batchSize, msg, messageO
 
     // Process images in sequence
     for (let i = 0; i < images.length; i++) {
+      if (state.isTimedOut()) return;
+      let timerId = null;
       try {
         await Promise.race([
           processSingleImage(images[i], i, chatId, messageOptions),
           new Promise((_, reject) => {
-            setTimeout(() => {
+            timerId = setTimeout(() => {
               reject(new Error(`Timeout exceeded: 1 minute for image #${i + 1}`));
             }, 60000);
           }),
         ]);
       } catch (error) {
         console.error(`Error or timeout during image #${i + 1}:`, error);
-        bot.sendMessage(
-          chatId,
-          `Image #${i + 1} took too long or failed to process. Skipping it...`,
-          messageOptions
-        );
+        if (!state.isTimedOut()) {
+          bot.sendMessage(
+            chatId,
+            `Image #${i + 1} took too long or failed to process. Skipping it...`,
+            messageOptions
+          );
+        }
+      } finally {
+        if (timerId !== null) clearTimeout(timerId);
       }
     }
 
-    if (!messageOptions.message_thread_id) {
+    if (!state.isTimedOut() && !messageOptions.message_thread_id) {
       bot.sendMessage(chatId, 'Here you go! Right-click / long-press to save them!', messageOptions);
     }
   } catch (error) {
+    if (state.isTimedOut()) return;
+
     // If invalid token
     if (
       error &&
@@ -1136,42 +1152,49 @@ async function performGenerationAndSendStickers(prompt, batchSize, msg, messageO
 /**
  * Process a single image into a sticker:
  *  1. Download it
- *  2. Remove background
- *  3. Convert to sticker
- *  4. Send to chat
+ *  2. Skip background removal if natively transparent; otherwise run Supernet BiRefNet (with local fallback)
+ *  3. Convert directly to transparent 512x512 WebP via sharp (never running double BG removal)
+ *  4. Send to chat and clean up temporary render files
  */
-async function processSingleImage(imageUrl, idx, chatId, threadOptions) {
-  const filePath = `renders/telegram_${Date.now()}_${idx + 1}.png`;
+async function processSingleImage(imageItem, idx, chatId, threadOptions) {
+  const imageUrl = typeof imageItem === 'string' ? imageItem : imageItem.url;
+  const nativeTransparent = typeof imageItem === 'object' && Boolean(imageItem.nativeTransparent);
+  const filePath = path.join(process.cwd(), 'renders', `telegram_${Date.now()}_${idx + 1}.png`);
+  let bgRemovedFilePath = null;
+  let stickerFilePath = null;
 
-  // Save to disk
-  await saveFile(filePath, imageUrl);
-  console.log(`Saved image to ${filePath}`);
-
-  // Remove background
-  let stickerImage;
   try {
-    stickerImage = await removeImageBg(filePath);
-  } catch (error) {
-    throw new Error(`removeImageBg failed: ${error.message || error}`);
-  }
+    // Save to disk
+    await saveFile(filePath, imageUrl);
+    console.log(`Saved image to ${filePath}`);
 
-  const bgRemovedFilePath = filePath.replace('.png', '_nobg.png');
-  await stickerImage.write(bgRemovedFilePath);
-  console.log(`Saved background-removed image to ${bgRemovedFilePath}`);
+    let sourceForSticker = filePath;
+    if (!nativeTransparent) {
+      const bgResult = await removeBackgroundForSticker(globalSogni, filePath);
+      bgRemovedFilePath = bgResult.filePath;
+      sourceForSticker = bgRemovedFilePath;
+      console.log(`Saved background-removed image (${bgResult.method}) to ${bgRemovedFilePath}`);
+    }
 
-  // Convert to sticker
-  let stickerFilePath;
-  try {
-    stickerFilePath = await convertImageToSticker(bgRemovedFilePath);
-    console.log('Generated sticker file path:', stickerFilePath);
-  } catch (conversionError) {
-    throw new Error(`convertImageToSticker failed: ${conversionError.message || conversionError}`);
-  }
+    // Convert directly to transparent WebP preserving full RGBA alpha
+    try {
+      stickerFilePath = await convertImageToSticker(sourceForSticker, { alreadyTransparent: true });
+      console.log('Generated sticker file path:', stickerFilePath);
+    } catch (conversionError) {
+      throw new Error(`convertImageToSticker failed: ${conversionError.message || conversionError}`);
+    }
 
-  if (fs.existsSync(stickerFilePath)) {
-    await bot.sendSticker(chatId, fs.createReadStream(stickerFilePath), threadOptions);
-  } else {
-    throw new Error(`Sticker file not found: ${stickerFilePath}`);
+    if (fs.existsSync(stickerFilePath)) {
+      await bot.sendSticker(chatId, fs.createReadStream(stickerFilePath), threadOptions);
+    } else {
+      throw new Error(`Sticker file not found: ${stickerFilePath}`);
+    }
+  } finally {
+    await Promise.all([
+      safeUnlink(filePath),
+      safeUnlink(bgRemovedFilePath),
+      safeUnlink(stickerFilePath),
+    ]);
   }
 }
 
@@ -1180,6 +1203,7 @@ async function processSingleImage(imageUrl, idx, chatId, threadOptions) {
  */
 async function performVideoGeneration(prompt, msg, messageOptions, imagePath = null, state = { isTimedOut: () => false }) {
   const chatId = msg.chat.id;
+  let videoFilePath = null;
 
   try {
     // Select the appropriate model based on whether we have an image
@@ -1188,7 +1212,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
       : 'wan_v2.2-14b-fp8_t2v_lightx2v'; // Text-to-video model (speed variant)
 
     const fps = 16;
-    const frames = 80; // 5 seconds at 16fps = 80 frames
+    const frames = 81; // 5 seconds at 16fps (4k+1 frames required by Wan 2.2)
 
     const projectType = imagePath ? 'image-to-video' : 'text-to-video';
     console.log(`Creating ${projectType} project with model: ${model}, prompt: "${prompt}"`);
@@ -1200,7 +1224,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
       negativePrompt: 'low quality, blurry, distorted',
       stylePrompt: '',
       steps: 4,
-      guidance: 7,
+      guidance: 1,
       numberOfMedia: 1,
       fps: fps,
       frames: frames,
@@ -1248,7 +1272,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
 
     // Download and send the video
     const videoUrl = videos[0];
-    const videoFilePath = `renders/telegram_video_${Date.now()}.mp4`;
+    videoFilePath = path.join(process.cwd(), 'renders', `telegram_video_${Date.now()}.mp4`);
 
     await saveFile(videoFilePath, videoUrl);
     if (state.isTimedOut()) return;
@@ -1284,6 +1308,8 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
 
     console.error('Error performing video generation:', error);
     bot.sendMessage(chatId, 'An error occurred during video generation. Please try again later.', messageOptions);
+  } finally {
+    await safeUnlink(videoFilePath);
   }
 }
 module.exports = startTelegramBot;

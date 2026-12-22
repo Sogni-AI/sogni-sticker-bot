@@ -4,8 +4,18 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
-const removeImageBg = require('./lib/removeImageBgOriginal');
-const { createVideoRateLimiter, runWithSoftTimeout, sanitizeImageExtension } = require('./lib/botGuards');
+const { convertToStickerPngBuffer } = require('./lib/convertImageToSticker');
+const {
+  parseStickerPrompt,
+  generateStickerBatch,
+  removeBackgroundForSticker,
+} = require('./lib/stickerModels');
+const {
+  createVideoRateLimiter,
+  runWithSoftTimeout,
+  sanitizeImageExtension,
+  safeUnlink,
+} = require('./lib/botGuards');
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 
@@ -111,10 +121,11 @@ async function processImageForVideo(imagePath) {
   };
 }
 
-// Exponential backoff for Discord
+// Exponential backoff for Discord (capped at 60 seconds)
 let discordRetryCount = 0;
 const discordMaxRetries = 1000;
 const baseDelayMs = 1000; // 1 second initial delay
+const maxBackoffMs = 60000; // 60 second cap
 
 function exponentialReconnect(client) {
   if (discordRetryCount >= discordMaxRetries) {
@@ -123,7 +134,7 @@ function exponentialReconnect(client) {
     return;
   }
 
-  const backoffTime = Math.pow(2, discordRetryCount) * baseDelayMs;
+  const backoffTime = Math.min(Math.pow(2, discordRetryCount) * baseDelayMs, maxBackoffMs);
   discordRetryCount++;
   console.warn(`Attempting to reconnect to Discord in ${backoffTime / 1000}s (attempt #${discordRetryCount})...`);
 
@@ -212,23 +223,32 @@ function attachEventListeners(client) {
       }
     }
 
+    // Check pending image-to-video context BEFORE requiring the command prefix so
+    // users can reply with a plain text prompt in the 2-step image-to-video flow.
+    const recognizedCommands = ['start', 'help', 'generate', 'imagine', 'video', 'repeat'];
+    const pendingContext = userImageContext[userId];
+    if (
+      pendingContext &&
+      !pendingContext.isProcessing &&
+      pendingContext.channelId === message.channel.id &&
+      userMessage.length > 0
+    ) {
+      if (userMessage.startsWith(prefix)) {
+        const textAfterPrefix = userMessage.slice(prefix.length).trim();
+        const commandWord = textAfterPrefix.split(/ +/)[0].toLowerCase();
+        if (!recognizedCommands.includes(commandWord)) {
+          await handleImageToVideoPrompt(message, userId, textAfterPrefix);
+          return;
+        }
+      } else {
+        await handleImageToVideoPrompt(message, userId, userMessage);
+        return;
+      }
+    }
+
     // If no command prefix and no image attachment, ignore the message
     if (!userMessage.startsWith(prefix)) {
       return;
-    }
-
-    // Check if user has pending image context and is sending a text message with prefix
-    if (userImageContext[userId] && userMessage.startsWith(prefix)) {
-      // Extract the message content after the prefix
-      const textAfterPrefix = userMessage.slice(prefix.length).trim();
-      // If it's not a recognized command, treat it as an image-to-video prompt
-      const recognizedCommands = ['start', 'help', 'generate', 'imagine', 'video', 'repeat'];
-      const commandWord = textAfterPrefix.split(/ +/)[0].toLowerCase();
-
-      if (!recognizedCommands.includes(commandWord)) {
-        await handleImageToVideoPrompt(message, userId, textAfterPrefix);
-        return;
-      }
     }
 
     const args = userMessage.slice(prefix.length).trim().split(/ +/);
@@ -258,8 +278,9 @@ function attachEventListeners(client) {
     }
     // ----- Updated line below: now we check if command is 'generate' OR 'imagine' -----
     else if (command === 'generate' || command === 'imagine') {
-      const prompt = args.join(' ');
-      if (!prompt) {
+      const rawPrompt = args.join(' ');
+      const { prompt: cleanedPrompt } = parseStickerPrompt(rawPrompt);
+      if (!cleanedPrompt) {
         message.channel.send(
           'Please provide a prompt. Usage: `!generate [your prompt]` or `!imagine [your prompt]`.'
         );
@@ -271,18 +292,18 @@ function attachEventListeners(client) {
         return;
       }
 
-      // Save last prompt for this user
-      lastPromptByUser[userId] = prompt;
+      // Save last prompt (including any opt-in model flags) for this user
+      lastPromptByUser[userId] = rawPrompt;
 
       // Queue request
-      requestQueue.push({ userId, channel: message.channel, prompt });
+      requestQueue.push({ userId, channel: message.channel, prompt: rawPrompt });
       pendingUsers.add(userId);
 
       if (isProcessing) {
         const positionInQueue = requestQueue.findIndex((req) => req.userId === userId) + 1;
         message.channel.send(`Your request is queued. You are number ${positionInQueue} in the queue.`);
       } else {
-        message.channel.send(`Generating images for: ${prompt}`);
+        message.channel.send(`Generating images for: ${rawPrompt}`);
       }
 
       processNextRequest(sogniRef);
@@ -395,6 +416,7 @@ async function handleImageAttachment(message, imageAttachment, userId) {
     const timestamp = Date.now();
     const ext = sanitizeImageExtension(imageAttachment.name);
     const filePath = path.join(__dirname, 'renders', `discord_img2vid_${timestamp}.${ext}`);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
 
     const response = await fetch(imageAttachment.url);
     const buffer = await response.arrayBuffer();
@@ -464,6 +486,7 @@ async function handleImageToVideoPrompt(message, userId, promptOverride = null) 
   const { allowed } = checkVideoRateLimit(rateLimitKey);
 
   if (!allowed) {
+    safeUnlink(context.filePath);
     delete userImageContext[userId];
     message.channel.send(`⏸️ You've reached your daily limit of ${MAX_VIDEOS_PER_DAY} videos. Try again tomorrow!`);
     return;
@@ -507,9 +530,37 @@ async function handleImageToVideoPrompt(message, userId, promptOverride = null) 
   processNextRequest(sogniRef);
 }
 
+let contextCleanupTimer = null;
+
 //Start the Discord Bot
 function startDiscordBot(sogni) {
   sogniRef = sogni; // store reference for processNextRequest
+
+  if (!contextCleanupTimer) {
+    const CONTEXT_TIMEOUT = 10 * 60 * 1000; // 10 minutes
+    contextCleanupTimer = setInterval(() => {
+      const now = Date.now();
+      let cleanedCount = 0;
+
+      for (const [uid, context] of Object.entries(userImageContext)) {
+        if (!context.isProcessing && now - context.timestamp > CONTEXT_TIMEOUT) {
+          console.log(
+            `Cleaning up stale Discord image context for user ${uid} (age: ${Math.floor((now - context.timestamp) / 1000)}s)`
+          );
+          safeUnlink(context.filePath);
+          delete userImageContext[uid];
+          cleanedCount++;
+        }
+      }
+
+      if (cleanedCount > 0) {
+        console.log(`Cleaned up ${cleanedCount} stale Discord image context(s)`);
+      }
+    }, 5 * 60 * 1000); // Run every 5 minutes
+    if (typeof contextCleanupTimer.unref === 'function') {
+      contextCleanupTimer.unref();
+    }
+  }
 
   // Create the initial client
   const client = new Client({
@@ -544,49 +595,25 @@ async function processNextRequest(sogni) {
 
   // Wrap main request logic
   const handleRequest = async (state) => {
-    // We’ll use the same prompt each attempt if the NSFW filter zeroes out
-    const style = 'One big Sticker, thin white outline, cartoon, solid green screen background';
-    const negativePrompt =
-      'Pencil, pen, hands, malformation, bad anatomy, bad hands, missing fingers, cropped, low quality, bad quality, jpeg artifacts, watermark';
-    const model = 'flux1-schnell-fp8';
+    const { prompt: cleanedPrompt, modelKey, explicitFlag } = parseStickerPrompt(prompt);
     const batchSize = 1; // Discord set to 1 by default here
 
-    let images = [];
-    const maxNsfwRetries = 2;
-
-    for (let attempt = 1; attempt <= maxNsfwRetries; attempt++) {
-      if (state.isTimedOut()) return;
-
-      const result = await sogni.createImageProject({
-        tokenType: 'spark',
-        network: 'fast',
-        modelId: model,
-        positivePrompt: prompt,
-        negativePrompt: negativePrompt,
-        stylePrompt: style,
-        steps: 4,
-        guidance: 1,
-        numberOfMedia: batchSize,
-        sizePreset: 'custom',
-        width: 512,
-        height: 512,
-      });
-
-      if (state.isTimedOut()) return;
-
-      if (attempt > 1) {
-        channel.send(`**Attempt ${attempt}**: Generating...`);
-      }
-
-      images = result.imageUrls || [];
-
-      if (images.length === 0 && attempt < maxNsfwRetries) {
+    const { images } = await generateStickerBatch(sogni, {
+      prompt: cleanedPrompt,
+      batchSize,
+      modelKey,
+      explicitFlag,
+      maxNsfwRetries: 2,
+      isTimedOut: () => state.isTimedOut(),
+      onAttempt: ({ attempt }) => {
+        if (attempt > 1) {
+          channel.send(`**Attempt ${attempt}**: Generating...`);
+        }
+      },
+      onNsfwRetry: () => {
         channel.send('No images generated — possibly NSFW filter false positive. Retrying...');
-        continue;
-      } else {
-        break; // we either have images or we’re at final attempt
-      }
-    }
+      },
+    });
 
     if (state.isTimedOut()) return;
 
@@ -605,10 +632,10 @@ async function processNextRequest(sogni) {
       );
     }
 
-    // For each image, remove background and send to Discord
+    // For each image, preserve native alpha or remove background via BiRefNet and send to Discord
     for (let i = 0; i < images.length; i++) {
       if (state.isTimedOut()) return;
-      await processImage(images[i], channel, i);
+      await processImage(sogni, images[i], channel, i);
     }
 
     if (!state.isTimedOut()) {
@@ -617,15 +644,19 @@ async function processNextRequest(sogni) {
   };
 
   await runWithSoftTimeout({
-    timeoutMs: 30000,
+    timeoutMs: 60000,
     workFn: handleRequest,
     onTimeout: () => {
-      console.error('Timeout processing Discord sticker request (30s)');
-      channel.send('Your request took too long (over 30 seconds) and was canceled. Please try again.');
+      console.error('Timeout processing Discord sticker request (60s)');
+      channel.send('Your request took too long (over 60 seconds) and was canceled. Please try again.');
     },
     onError: (error) => {
       console.error('Error processing request:', error);
-      channel.send('Your request took too long (over 30 seconds) and was canceled. Please try again.');
+      if (error && error.message && error.message.includes('Insufficient funds')) {
+        channel.send('Sorry, the bot is out of funds. Please request a top-up!');
+      } else {
+        channel.send('An error occurred while generating your stickers. Please try again.');
+      }
     },
     onSettled: () => {
       pendingUsers.delete(userId);
@@ -638,28 +669,35 @@ async function processNextRequest(sogni) {
 /**
  * processImage:
  *  - Saves the image
- *  - Removes background
- *  - Sends the result in Discord
+ *  - Preserves native alpha (or removes background via Supernet BiRefNet with local fallback)
+ *  - Converts to <=512x512 transparent PNG via sharp and sends to Discord
+ *  - Cleans up temporary render files
  */
-async function processImage(imageUrl, channel, idx) {
-  try {
-    const filePath = path.join(process.cwd(), 'renders', `discord_${Date.now()}_${idx + 1}.png`);
+async function processImage(sogni, imageItem, channel, idx) {
+  const imageUrl = typeof imageItem === 'string' ? imageItem : imageItem.url;
+  const nativeTransparent = typeof imageItem === 'object' && Boolean(imageItem.nativeTransparent);
+  const filePath = path.join(process.cwd(), 'renders', `discord_${Date.now()}_${idx + 1}.png`);
+  let bgRemovedFilePath = null;
 
+  try {
     // Save the image file
     await saveFile(filePath, imageUrl);
 
-    // Remove background from the image
-    let stickerImage;
-    try {
-      stickerImage = await removeImageBg(filePath);
-    } catch (error) {
-      console.error('Error in removeImageBg:', error);
-      channel.send('An error occurred while removing the background from an image. Skipping this one.');
-      return;
+    let sourceForPng = filePath;
+    if (!nativeTransparent) {
+      try {
+        const bgResult = await removeBackgroundForSticker(sogni, filePath);
+        bgRemovedFilePath = bgResult.filePath;
+        sourceForPng = bgRemovedFilePath;
+      } catch (error) {
+        console.error('Error removing background:', error);
+        channel.send('An error occurred while removing the background from an image. Skipping this one.');
+        return;
+      }
     }
 
-    // Get image buffer from Jimp object
-    const imageBuffer = await stickerImage.getBuffer('image/png');
+    // Resize to <=512x512 transparent PNG preserving full RGBA alpha
+    const imageBuffer = await convertToStickerPngBuffer(sourceForPng);
 
     // Create an attachment from the buffer
     const attachment = new AttachmentBuilder(imageBuffer, { name: `sogni_sticker_${idx + 1}.png` });
@@ -669,6 +707,8 @@ async function processImage(imageUrl, channel, idx) {
   } catch (err) {
     console.error('Error processing image:', err);
     channel.send('Error occurred while processing an image. Skipping...');
+  } finally {
+    await Promise.all([safeUnlink(filePath), safeUnlink(bgRemovedFilePath)]);
   }
 }
 
@@ -677,83 +717,88 @@ async function processImage(imageUrl, channel, idx) {
  */
 async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = null) {
   const performVideoGeneration = async (state) => {
-    // Select the appropriate model based on whether we have an image
-    const model = imagePath
-      ? 'wan_v2.2-14b-fp8_i2v_lightx2v'  // Image-to-video model (speed variant)
-      : 'wan_v2.2-14b-fp8_t2v_lightx2v'; // Text-to-video model (speed variant)
+    let videoFilePath = null;
+    try {
+      // Select the appropriate model based on whether we have an image
+      const model = imagePath
+        ? 'wan_v2.2-14b-fp8_i2v_lightx2v'  // Image-to-video model (speed variant)
+        : 'wan_v2.2-14b-fp8_t2v_lightx2v'; // Text-to-video model (speed variant)
 
-    const fps = 16;
-    const frames = 80; // 5 seconds at 16fps = 80 frames
+      const fps = 16;
+      const frames = 81; // 5 seconds at 16fps (4k+1 frames required by Wan 2.2)
 
-    const projectType = imagePath ? 'image-to-video' : 'text-to-video';
-    console.log(`Creating ${projectType} project with model: ${model}, prompt: "${prompt}"`);
+      const projectType = imagePath ? 'image-to-video' : 'text-to-video';
+      console.log(`Creating ${projectType} project with model: ${model}, prompt: "${prompt}"`);
 
-    const projectParams = {
-      tokenType: 'spark',
-      modelId: model,
-      positivePrompt: prompt,
-      negativePrompt: 'low quality, blurry, distorted',
-      stylePrompt: '',
-      steps: 4,
-      guidance: 7,
-      numberOfMedia: 1,
-      fps: fps,
-      frames: frames,
-      network: 'fast',
-    };
+      const projectParams = {
+        tokenType: 'spark',
+        modelId: model,
+        positivePrompt: prompt,
+        negativePrompt: 'low quality, blurry, distorted',
+        stylePrompt: '',
+        steps: 4,
+        guidance: 1,
+        numberOfMedia: 1,
+        fps: fps,
+        frames: frames,
+        network: 'fast',
+      };
 
-    // Add reference image for image-to-video workflow
-    if (imagePath) {
-      console.log(`Processing reference image from ${imagePath}`);
+      // Add reference image for image-to-video workflow
+      if (imagePath) {
+        console.log(`Processing reference image from ${imagePath}`);
 
-      // Process the image to ensure valid dimensions (480-512, divisible by 2)
-      const processedImage = await processImageForVideo(imagePath);
+        // Process the image to ensure valid dimensions (480-512, divisible by 2)
+        const processedImage = await processImageForVideo(imagePath);
 
-      projectParams.referenceImage = processedImage.buffer;
-      projectParams.width = processedImage.width;
-      projectParams.height = processedImage.height;
+        projectParams.referenceImage = processedImage.buffer;
+        projectParams.width = processedImage.width;
+        projectParams.height = processedImage.height;
 
-      console.log(`Reference image processed: ${processedImage.width}x${processedImage.height} (${processedImage.buffer.length} bytes)`);
-    } else {
-      // For text-to-video, use 512x512 for faster generation
-      projectParams.width = 512;
-      projectParams.height = 512;
-      console.log('Using 512x512 for text-to-video (optimized for speed)');
-    }
+        console.log(`Reference image processed: ${processedImage.width}x${processedImage.height} (${processedImage.buffer.length} bytes)`);
+      } else {
+        // For text-to-video, use 512x512 for faster generation
+        projectParams.width = 512;
+        projectParams.height = 512;
+        console.log('Using 512x512 for text-to-video (optimized for speed)');
+      }
 
-    if (state.isTimedOut()) return;
-    const result = await sogni.createVideoProject(projectParams);
-    if (state.isTimedOut()) return;
+      if (state.isTimedOut()) return;
+      const result = await sogni.createVideoProject(projectParams);
+      if (state.isTimedOut()) return;
 
-    console.log(`Video project created: ${result.project.id}`);
-    const statusMessage = imagePath
-      ? '🎬 Image-to-video project created, waiting for completion...'
-      : 'Video project created, waiting for completion...';
-    channel.send(statusMessage);
+      console.log(`Video project created: ${result.project.id}`);
+      const statusMessage = imagePath
+        ? '🎬 Image-to-video project created, waiting for completion...'
+        : 'Video project created, waiting for completion...';
+      channel.send(statusMessage);
 
-    const videos = result.videoUrls || [];
-    console.log(`Video project ${result.project.id} completed. Received ${videos.length} video(s).`);
+      const videos = result.videoUrls || [];
+      console.log(`Video project ${result.project.id} completed. Received ${videos.length} video(s).`);
 
-    if (videos.length === 0) {
-      channel.send('No video was generated. Please try a different prompt!');
-      return;
-    }
+      if (videos.length === 0) {
+        channel.send('No video was generated. Please try a different prompt!');
+        return;
+      }
 
-    // Download and send the video
-    const videoUrl = videos[0];
-    const videoFilePath = path.join(process.cwd(), 'renders', `discord_video_${Date.now()}.mp4`);
+      // Download and send the video
+      const videoUrl = videos[0];
+      videoFilePath = path.join(process.cwd(), 'renders', `discord_video_${Date.now()}.mp4`);
 
-    await saveFile(videoFilePath, videoUrl);
-    if (state.isTimedOut()) return;
-    console.log(`Saved video to ${videoFilePath}`);
+      await saveFile(videoFilePath, videoUrl);
+      if (state.isTimedOut()) return;
+      console.log(`Saved video to ${videoFilePath}`);
 
-    // Send the video as an attachment
-    if (fs.existsSync(videoFilePath)) {
-      const attachment = new AttachmentBuilder(videoFilePath, { name: 'sogni_video.mp4' });
-      await channel.send({ files: [attachment] });
-      channel.send('Here is your video!');
-    } else {
-      throw new Error(`Video file not found: ${videoFilePath}`);
+      // Send the video as an attachment
+      if (fs.existsSync(videoFilePath)) {
+        const attachment = new AttachmentBuilder(videoFilePath, { name: 'sogni_video.mp4' });
+        await channel.send({ files: [attachment] });
+        channel.send('Here is your video!');
+      } else {
+        throw new Error(`Video file not found: ${videoFilePath}`);
+      }
+    } finally {
+      await safeUnlink(videoFilePath);
     }
   };
 
@@ -773,10 +818,13 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
     },
     onSettled: () => {
-      // Clean up image context if this was an image-to-video request
-      if (imagePath && userImageContext[userId]) {
-        delete userImageContext[userId];
-        console.log(`Cleaned up image context for user ${userId}`);
+      // Clean up image context and temporary reference image if this was an image-to-video request
+      if (imagePath) {
+        safeUnlink(imagePath);
+        if (userImageContext[userId]) {
+          delete userImageContext[userId];
+          console.log(`Cleaned up image context for user ${userId}`);
+        }
       }
 
       pendingUsers.delete(userId);

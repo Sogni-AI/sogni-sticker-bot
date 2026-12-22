@@ -20,8 +20,8 @@ Want to create sticker packs from a collection of generated stickers? Details in
 ## How It Works
 
 1. Users type a command (`!generate <prompt>`) in your Telegram/Discord server or DM.  
-2. The bot connects to **Sogni Supernet** to create AI-generated images.  
-3. The images are automatically processed (background removed, etc.) and then returned as stickers!
+2. The bot connects to **Sogni Supernet** to generate native transparent stickers with **Ming Image 0.2 Design** (`ming_image_02_design_int8_convrot`) by default — with opt-in support for **Seedream 5.5** (`--seedream`), **GPT Image 2.6** (`--gpt`), or **FLUX.1 Schnell + Supernet BiRefNet** (`--flux`), plus automatic fallback if Ming workers are unavailable.  
+3. The transparent PNGs are converted cleanly to 512×512 WebP (Telegram) or PNG (Discord) stickers preserving full RGBA alpha!
 
 ### Why Sogni?
 
@@ -69,6 +69,9 @@ SOGNI_PASSWORD=mySogniPassword
 
 APP_ID=stickerbot
 SOGNI_BOT_DATA_DIR=./data
+DEFAULT_BATCH_SIZE=5
+# Optional: ming (default), seedream, gpt, or flux
+STICKER_MODEL=ming
 ```
 
 - **TELEGRAM_BOT_TOKEN**: Provided by [@BotFather](https://t.me/BotFather) after creating a Telegram bot.  
@@ -76,6 +79,8 @@ SOGNI_BOT_DATA_DIR=./data
 - **SOGNI_USERNAME** & **SOGNI_PASSWORD**: Your free Sogni account credentials.  
 - **APP_ID**: Any string that uniquely identifies your bot. Defaults to “stickerbot,” but you can set any name you like.  
 - **SOGNI_BOT_DATA_DIR**: Optional writable directory for bot state like Telegram whitelist/blacklist config. Defaults to the current working directory.  
+- **DEFAULT_BATCH_SIZE**: Default sticker count for private Telegram chats (1–16, defaults to `5`).  
+- **STICKER_MODEL**: Optional default sticker model (`ming` [default], `seedream`, `gpt`, or `flux`). Users can also override per prompt with `--seedream`, `--gpt`, or `--flux`.  
 
 ### 4. Create a Telegram Bot (If You Want Telegram)
 
@@ -114,6 +119,8 @@ That’s it! The bot should connect to both Telegram and Discord if you provided
 - **Discord**:  
   1. Type `!generate <prompt>` in any channel where the bot can read messages.  
   2. The bot will DM or respond in the same channel with the generated stickers.
+
+- **Model Overrides (Opt-In)**: Add `--seedream` (Seedream 5.5 transparent), `--gpt` (GPT Image 2.6 Flare transparent), or `--flux` (FLUX.1 Schnell + Supernet BiRefNet) to any `!generate` / `!imagine` prompt.
 
 - **Repeat**: Use `!repeat` to generate more images based on your **previous** prompt, if you want more variations.
 
