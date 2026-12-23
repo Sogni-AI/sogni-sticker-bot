@@ -8,6 +8,8 @@ before(async () => {
 });
 after(() => bot.close());
 
+const picture = (name, size = 5 * 1024 * 1024) => ({ name, size, url: `${bot.url}/media/${name}` });
+
 test('gives each person ten vendor stickers a day and keeps the standard model going', async () => {
   bot.send({ user: 'a', text: '!generate happy cat --gpt' });
   await bot.saw('a', 'Here you go!');
@@ -34,9 +36,9 @@ test('gives each person ten vendor stickers a day and keeps the standard model g
 });
 
 test('cancels stickers and videos that take too long, and then takes the next request', async (t) => {
-  bot.sogni.state.hold = true;
+  bot.sogni.state.hold = new Promise(() => {});
   t.after(() => {
-    bot.sogni.state.hold = false;
+    bot.sogni.state.hold = null;
   });
   const from = bot.sogni.projects.length;
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -51,7 +53,27 @@ test('cancels stickers and videos that take too long, and then takes the next re
   assert.deepEqual(bot.sogni.projects.slice(from).map((project) => project.cancelled), [true, true]);
   t.mock.timers.reset();
 
-  bot.sogni.state.hold = false;
+  bot.sogni.state.hold = null;
   bot.send({ user: 'c', text: '!video quick cat' });
   await bot.saw('c', 'Here is your video!');
+});
+
+test('keeps only the newest photo of a person, and none after the video', async () => {
+  assert.deepEqual(bot.renders(), []);
+  bot.send({ user: 'e', image: picture('first.png') });
+  await bot.saw('e', 'Got your image!');
+  const [first] = bot.renders();
+  bot.send({ user: 'e', image: picture('second.webp', 100 * 1024 * 1024) });
+  await bot.saw('e', 'Got your image!', 2);
+  await until(() => bot.renders().length === 1, 'the first photo to go');
+  assert.notEqual(bot.renders()[0], first);
+  bot.send({ user: 'e', text: 'make me smile' });
+  await bot.saw('e', 'Here is your video!');
+  await until(() => bot.renders().length === 0, 'the second photo to go');
+});
+
+test('asks for a smaller image when one is over 100 MB', async () => {
+  bot.send({ user: 'f', image: picture('huge.png', 100 * 1024 * 1024 + 1) });
+  await bot.saw('f', 'That image is too large. Please send one of up to 100 MB.');
+  assert.deepEqual(bot.renders(), []);
 });

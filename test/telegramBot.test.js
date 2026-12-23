@@ -1,5 +1,6 @@
 const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { startTelegram, until } = require('./support/bots');
 
 let bot;
@@ -9,6 +10,11 @@ before(async () => {
 after(() => bot.close());
 
 const projectsSince = (count) => bot.sogni.projects.slice(count).map(({ params }) => [params.modelId, params.numberOfMedia]);
+
+test('removes the photos of an earlier run at the start, and nothing else', () => {
+  assert.deepEqual(bot.renders(), []);
+  assert.ok(fs.existsSync('renders/keep.png'));
+});
 
 test('makes the stickers that are asked for, and more with !repeat', async () => {
   const from = bot.sogni.projects.length;
@@ -47,9 +53,9 @@ test('gives each person ten vendor stickers a day and keeps the standard model g
 });
 
 test('cancels stickers and videos that take too long, and then takes the next request', async (t) => {
-  bot.sogni.state.hold = true;
+  bot.sogni.state.hold = new Promise(() => {});
   t.after(() => {
-    bot.sogni.state.hold = false;
+    bot.sogni.state.hold = null;
   });
   const from = bot.sogni.projects.length;
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -63,7 +69,7 @@ test('cancels stickers and videos that take too long, and then takes the next re
   assert.deepEqual(bot.sogni.projects.slice(from).map((project) => project.cancelled), [true, true]);
   t.mock.timers.reset();
 
-  bot.sogni.state.hold = false;
+  bot.sogni.state.hold = null;
   bot.send({ user: 4, text: '!generate quick cat' });
   await bot.saw(4, 'Here you go!');
   bot.send({ user: 6, text: '!video quick cat' });
@@ -128,4 +134,46 @@ test('the word lists of a group also hold for !repeat', async () => {
     bot.sogni.projects.slice(from).map(({ params }) => params.positivePrompt),
     ['happy spider', 'happy spider', 'happy bird', 'happy bird']
   );
+});
+
+test('keeps only the newest photo of a person, and none after the video', async () => {
+  bot.send({ user: 13, photo: 'first' });
+  await bot.saw(13, 'Got your image!');
+  const [first] = bot.renders();
+  bot.send({ user: 13, photo: 'second' });
+  await bot.saw(13, 'Got your image!', 2);
+  await until(() => bot.renders().length === 1, 'the first photo to go');
+  assert.notEqual(bot.renders()[0], first);
+  bot.send({ user: 13, text: 'make me smile' });
+  await bot.saw(13, 'Here is your video!');
+  await until(() => bot.renders().length === 0, 'the second photo to go');
+});
+
+test('a photo that arrives while a video is being made waits for the next prompt', async (t) => {
+  const from = bot.sogni.projects.length;
+  const video = Promise.withResolvers();
+  bot.sogni.state.hold = video.promise;
+  let download;
+  bot.telegram.respond = (req, res) => {
+    if (!req.url.includes('photos/later.png')) return false;
+    download = () => req.socket.destroyed || res.end(bot.picture);
+    return true;
+  };
+  t.after(() => {
+    bot.sogni.state.hold = null;
+    bot.telegram.respond = null;
+  });
+
+  // Two photos of an album, the first with a caption, are handled at the same time.
+  bot.send({ user: 14, photo: 'first', caption: 'make me smile' });
+  bot.send({ user: 14, photo: 'later' });
+  await until(() => bot.sogni.projects.length === from + 1 && download, 'the first video to start');
+  download();
+  await bot.saw(14, 'Got your image!');
+  video.resolve();
+  await bot.saw(14, 'Here is your video!');
+  bot.send({ user: 14, text: 'make me wave' });
+  await bot.saw(14, 'Here is your video!', 2);
+  await until(() => bot.renders().length === 0, 'both photos to go');
+  assert.deepEqual(bot.sogni.projects.slice(from).map(({ params }) => params.positivePrompt), ['make me smile', 'make me wave']);
 });

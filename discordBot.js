@@ -5,6 +5,7 @@ const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
 const runProject = require('./lib/sogniProject');
+const { renderPath, removeLeftoverPhotos, storePhoto, releasePhoto } = require('./lib/renderFiles');
 const { convertToStickerPngBuffer } = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
@@ -31,6 +32,8 @@ const token = process.env.DISCORD_BOT_TOKEN;
 // Video rate limiting (keyed by immutable Discord user ID)
 const VIDEO_RATE_LIMIT_PATH = path.join(DATA_DIR, 'videoRateLimitDiscord.json');
 const MAX_VIDEOS_PER_DAY = 10;
+// Room for any photo of a phone or camera. Discord itself takes files of up to 500 MB.
+const MAX_PHOTO_MB = 100;
 const videoRateLimiter = createDailyLimiter({
   filePath: VIDEO_RATE_LIMIT_PATH,
   maxPerDay: MAX_VIDEOS_PER_DAY,
@@ -426,15 +429,14 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       return;
     }
 
-    // Download the image
-    const timestamp = Date.now();
-    const ext = sanitizeImageExtension(imageAttachment.name);
-    const filePath = path.join(__dirname, 'renders', `discord_img2vid_${timestamp}.${ext}`);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    if (imageAttachment.size > MAX_PHOTO_MB * 1024 * 1024) {
+      message.channel.send(`📷 That image is too large. Please send one of up to ${MAX_PHOTO_MB} MB.`);
+      return;
+    }
 
-    const response = await fetch(imageAttachment.url);
-    const buffer = await response.arrayBuffer();
-    fs.writeFileSync(filePath, Buffer.from(buffer));
+    // Download the image
+    const filePath = renderPath('discord_img2vid', sanitizeImageExtension(imageAttachment.name));
+    await saveFile(filePath, imageAttachment.url);
 
     console.log(`Downloaded image to ${filePath} for user ${userId}`);
 
@@ -445,22 +447,22 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       // Process immediately with caption as prompt
       console.log(`Image with caption received from user ${userId}: "${caption}"`);
 
-      userImageContext[userId] = {
+      storePhoto(userImageContext, userId, {
         filePath,
-        timestamp,
+        timestamp: Date.now(),
         channelId: message.channel.id,
         isProcessing: true
-      };
+      });
 
       await handleImageToVideoPrompt(message, userId, caption);
     } else {
       // Store context and wait for prompt
-      userImageContext[userId] = {
+      storePhoto(userImageContext, userId, {
         filePath,
-        timestamp,
+        timestamp: Date.now(),
         channelId: message.channel.id,
         isProcessing: false
-      };
+      });
 
       message.channel.send(
         '📷 Got your image! What kind of video would you like?\n\n' +
@@ -549,6 +551,7 @@ let contextCleanupTimer = null;
 //Start the Discord Bot
 function startDiscordBot(sogni) {
   sogniRef = sogni; // store reference for processNextRequest
+  removeLeftoverPhotos('discord_img2vid');
 
   if (!contextCleanupTimer) {
     const CONTEXT_TIMEOUT = 10 * 60 * 1000; // 10 minutes
@@ -690,7 +693,7 @@ async function processNextRequest(sogni) {
 async function processImage(sogni, imageItem, channel, idx) {
   const imageUrl = typeof imageItem === 'string' ? imageItem : imageItem.url;
   const nativeTransparent = typeof imageItem === 'object' && Boolean(imageItem.nativeTransparent);
-  const filePath = path.join(process.cwd(), 'renders', `discord_${Date.now()}_${idx + 1}.png`);
+  const filePath = renderPath('discord', 'png');
   let bgRemovedFilePath = null;
 
   try {
@@ -797,7 +800,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
 
       // Download and send the video
       const videoUrl = videos[0];
-      videoFilePath = path.join(process.cwd(), 'renders', `discord_video_${Date.now()}.mp4`);
+      videoFilePath = renderPath('discord_video', 'mp4');
 
       await saveFile(videoFilePath, videoUrl);
       if (state.isTimedOut()) return;
@@ -832,14 +835,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
     },
     onSettled: () => {
-      // Clean up image context and temporary reference image if this was an image-to-video request
-      if (imagePath) {
-        safeUnlink(imagePath);
-        if (userImageContext[userId]) {
-          delete userImageContext[userId];
-          console.log(`Cleaned up image context for user ${userId}`);
-        }
-      }
+      if (imagePath) releasePhoto(userImageContext, userId, imagePath);
 
       pendingUsers.delete(userId);
       isProcessing = false;

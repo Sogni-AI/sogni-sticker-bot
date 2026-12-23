@@ -19,15 +19,15 @@ async function until(check, what) {
   throw new Error(`Timed out waiting for ${what}`);
 }
 
-/** Answers like SogniClientWrapper. `state.hold` keeps new projects running until they are cancelled. */
+/** Answers like SogniClientWrapper. New projects run until `state.hold` resolves, or they are cancelled. */
 function fakeSogni(mediaUrl) {
   const projects = [];
-  const state = { hold: false };
+  const state = { hold: null };
   const create = (resultKey) => async ({ waitForCompletion = true, ...params }) => {
     const project = { id: `project-${projects.length + 1}`, params, cancelled: false };
     const urls = Array.from({ length: params.numberOfMedia }, (_, i) => `${mediaUrl}/${project.id}-${i}.png`);
     const result = new Promise((resolve, reject) => {
-      if (!state.hold) resolve(urls);
+      Promise.resolve(state.hold).then(() => resolve(urls));
       project.cancel = async () => {
         project.cancelled = true;
         reject({ code: 0, message: 'Project canceled' });
@@ -42,7 +42,7 @@ function fakeSogni(mediaUrl) {
 }
 
 /** One folder and one server for a test file; both bots keep their state in modules. */
-async function startOffline() {
+async function startOffline(platform) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sticker-bot-'));
   const picture = await sharp({ create: { width: 64, height: 64, channels: 4, background: '#ff000080' } }).png().toBuffer();
   const calls = [];
@@ -59,16 +59,21 @@ async function startOffline() {
       const fields = isForm ? new URLSearchParams(Buffer.concat(chunks).toString()) : searchParams;
       calls.push({ method, ...Object.fromEntries(fields) });
     }
+    const { file_id: fileId } = calls.at(-1) ?? {};
     if (telegram.respond?.(req, res, method)) return;
     if (!isApiCall) return res.end(picture);
     res.setHeader('Content-Type', 'application/json');
-    const result = method === 'getMe' ? { username: 'offline_bot' } : { message_id: 1, file_path: `photos/${calls.length}.png` };
+    const result = method === 'getMe' ? { username: 'offline_bot' } : { message_id: 1, file_path: `photos/${fileId}.png` };
     res.end(JSON.stringify({ ok: true, result }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 
   const home = process.cwd();
   process.chdir(dir);
+  // What an earlier run can leave behind: a photo that was waiting, and a finished render.
+  fs.mkdirSync('renders');
+  fs.writeFileSync(`renders/${platform}_img2vid_1.jpg`, 'photo');
+  fs.writeFileSync('renders/keep.png', 'render');
   process.env.SOGNI_BOT_DATA_DIR = dir;
   const close = () => {
     server.closeAllConnections();
@@ -77,8 +82,8 @@ async function startOffline() {
     fs.rmSync(dir, { recursive: true, force: true });
   };
   const url = `http://127.0.0.1:${server.address().port}`;
-  const renders = () => (fs.existsSync('renders') ? fs.readdirSync('renders') : []);
-  return { url, calls, telegram, renders, close, sogni: fakeSogni(`${url}/media`) };
+  const renders = () => fs.readdirSync('renders').filter((name) => name !== 'keep.png');
+  return { url, picture, calls, telegram, renders, close, sogni: fakeSogni(`${url}/media`) };
 }
 
 function replaceModule(name, exports) {
@@ -87,7 +92,7 @@ function replaceModule(name, exports) {
 }
 
 async function startTelegram() {
-  const offline = await startOffline();
+  const offline = await startOffline('telegram');
   process.env.TELEGRAM_BOT_TOKEN = 'offline-test-token';
   const TelegramBot = require('node-telegram-bot-api');
   let bot;
@@ -122,7 +127,7 @@ async function startTelegram() {
 }
 
 async function startDiscord() {
-  const offline = await startOffline();
+  const offline = await startOffline('discord');
   let client;
   replaceModule('discord.js', {
     GatewayIntentBits: {},
@@ -165,4 +170,4 @@ async function startDiscord() {
   return { ...offline, send, texts, saw, replies };
 }
 
-module.exports = { until, startTelegram, startDiscord };
+module.exports = { until, replaceModule, startTelegram, startDiscord };

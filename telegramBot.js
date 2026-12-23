@@ -5,6 +5,7 @@ const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
 const runProject = require('./lib/sogniProject');
+const { renderPath, removeLeftoverPhotos, storePhoto, releasePhoto } = require('./lib/renderFiles');
 const convertImageToSticker = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
@@ -245,6 +246,7 @@ let isProcessingVideo = false;
  */
 const startTelegramBot = (sogni) => {
   globalSogni = sogni;
+  removeLeftoverPhotos('telegram_img2vid');
 
   /**
    * /help command (available to everyone)
@@ -838,8 +840,7 @@ async function handlePhotoMessage(msg) {
   try {
     // Download the image
     const fileLink = await bot.getFileLink(photo.file_id);
-    const timestamp = Date.now();
-    const filePath = `renders/telegram_img2vid_${timestamp}.jpg`;
+    const filePath = renderPath('telegram_img2vid', 'jpg');
 
     await saveFile(filePath, fileLink);
     console.log(`Downloaded image to ${filePath} for user ${userId}`);
@@ -849,26 +850,26 @@ async function handlePhotoMessage(msg) {
       console.log(`Image with caption received from user ${userId}: "${caption}"`);
 
       // Store context and mark as processing
-      userImageContext[userId] = {
+      storePhoto(userImageContext, userId, {
         fileId: photo.file_id,
         filePath,
-        timestamp,
+        timestamp: Date.now(),
         chatId,
         isProcessing: true
-      };
+      });
 
       await handleImageToVideoRequest(msg, caption);
       return;
     }
 
     // No caption - store context and wait for prompt
-    userImageContext[userId] = {
+    storePhoto(userImageContext, userId, {
       fileId: photo.file_id,
       filePath,
-      timestamp,
+      timestamp: Date.now(),
       chatId,
       isProcessing: false
-    };
+    });
 
     await bot.sendMessage(
       chatId,
@@ -988,13 +989,7 @@ async function handleVideoRequest(msg, prompt, imagePath = null, onQueueRelease 
   const userId = msg.from.id;
 
   const releaseAll = () => {
-    if (imagePath) {
-      safeUnlink(imagePath);
-      if (userImageContext[userId]) {
-        delete userImageContext[userId];
-        console.log(`Cleaned up image context for user ${userId}`);
-      }
-    }
+    if (imagePath) releasePhoto(userImageContext, userId, imagePath);
     if (typeof onQueueRelease === 'function') {
       onQueueRelease();
     }
@@ -1075,7 +1070,7 @@ async function performGenerationAndSendStickers(
       let timerId = null;
       try {
         await Promise.race([
-          processSingleImage(images[i], i, chatId, messageOptions),
+          processSingleImage(images[i], chatId, messageOptions),
           new Promise((_, reject) => {
             timerId = setTimeout(() => {
               reject(new Error(`Timeout exceeded: 1 minute for image #${i + 1}`));
@@ -1152,10 +1147,10 @@ async function performGenerationAndSendStickers(
  *  3. Convert directly to transparent 512x512 WebP via sharp (never running double BG removal)
  *  4. Send to chat and clean up temporary render files
  */
-async function processSingleImage(imageItem, idx, chatId, threadOptions) {
+async function processSingleImage(imageItem, chatId, threadOptions) {
   const imageUrl = typeof imageItem === 'string' ? imageItem : imageItem.url;
   const nativeTransparent = typeof imageItem === 'object' && Boolean(imageItem.nativeTransparent);
-  const filePath = path.join(process.cwd(), 'renders', `telegram_${Date.now()}_${idx + 1}.png`);
+  const filePath = renderPath('telegram', 'png');
   let bgRemovedFilePath = null;
   let stickerFilePath = null;
 
@@ -1268,7 +1263,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath, st
 
     // Download and send the video
     const videoUrl = videos[0];
-    videoFilePath = path.join(process.cwd(), 'renders', `telegram_video_${Date.now()}.mp4`);
+    videoFilePath = renderPath('telegram_video', 'mp4');
 
     await saveFile(videoFilePath, videoUrl);
     if (state.isTimedOut()) return;
