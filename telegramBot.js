@@ -10,9 +10,10 @@ const {
   generateStickerBatch,
   removeBackgroundForSticker,
 } = require('./lib/stickerModels');
+const { takeStickers } = require('./lib/stickerLimits');
 const { backoffDelay, telegramRetryAfterMs, telegramStatus } = require('./lib/backoff');
 const {
-  createVideoRateLimiter,
+  createDailyLimiter,
   runWithSoftTimeout,
   escapeRegExp,
   validatePromptWordLists,
@@ -29,9 +30,9 @@ function ensureChannelConfigDir() {
 }
 
 const MAX_VIDEOS_PER_DAY = 10;
-const videoRateLimiter = createVideoRateLimiter({
+const videoRateLimiter = createDailyLimiter({
   filePath: VIDEO_RATE_LIMIT_PATH,
-  maxVideosPerDay: MAX_VIDEOS_PER_DAY,
+  maxPerDay: MAX_VIDEOS_PER_DAY,
   logPrefix: 'Telegram Video Counter',
 });
 
@@ -772,6 +773,16 @@ async function handleGenerationRequest(msg, rawPrompt, { isRepeat = false } = {}
     );
     return;
   }
+
+  const { granted, notice } = takeStickers(
+    `tg:${userId}`,
+    msg.from.username || `user_${userId}`,
+    modelKey,
+    batchSize
+  );
+  if (notice) bot.sendMessage(chatId, notice, messageOptions);
+  if (granted === 0) return;
+  batchSize = granted;
 
   // Store raw prompt (including opt-in model flags / count) for "!repeat"
   userLastPrompt[userId] = rawPrompt;

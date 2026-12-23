@@ -10,6 +10,7 @@ renders/
 channelConfig.json
 videoRateLimit.json
 videoRateLimitDiscord.json
+stickerRateLimit.json
 
 # IDE / agent files
 .vscode/

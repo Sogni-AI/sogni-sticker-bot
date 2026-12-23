@@ -10,8 +10,9 @@ const {
   generateStickerBatch,
   removeBackgroundForSticker,
 } = require('./lib/stickerModels');
+const { takeStickers } = require('./lib/stickerLimits');
 const {
-  createVideoRateLimiter,
+  createDailyLimiter,
   runWithSoftTimeout,
   sanitizeImageExtension,
   safeUnlink,
@@ -29,9 +30,9 @@ const token = process.env.DISCORD_BOT_TOKEN;
 // Video rate limiting (keyed by immutable Discord user ID)
 const VIDEO_RATE_LIMIT_PATH = path.join(DATA_DIR, 'videoRateLimitDiscord.json');
 const MAX_VIDEOS_PER_DAY = 10;
-const videoRateLimiter = createVideoRateLimiter({
+const videoRateLimiter = createDailyLimiter({
   filePath: VIDEO_RATE_LIMIT_PATH,
-  maxVideosPerDay: MAX_VIDEOS_PER_DAY,
+  maxPerDay: MAX_VIDEOS_PER_DAY,
   logPrefix: 'Discord Video Counter',
 });
 
@@ -41,6 +42,14 @@ function checkVideoRateLimit(userKey) {
 
 function incrementVideoCount(userKey, displayLabel) {
   return videoRateLimiter.increment(userKey, displayLabel);
+}
+
+/** Count one sticker for the author, or tell them that today's allowance is used up. */
+function takeSticker(message, rawPrompt) {
+  const { id, username } = message.author;
+  const { granted, notice } = takeStickers(`discord:${id}`, username || `user_${id}`, parseStickerPrompt(rawPrompt).modelKey, 1);
+  if (notice) message.channel.send(notice);
+  return granted > 0;
 }
 
 /**
@@ -292,6 +301,8 @@ function attachEventListeners(client) {
         return;
       }
 
+      if (!takeSticker(message, rawPrompt)) return;
+
       // Save last prompt (including any opt-in model flags) for this user
       lastPromptByUser[userId] = rawPrompt;
 
@@ -373,6 +384,8 @@ function attachEventListeners(client) {
         message.channel.send('You already have a pending request. Please wait until it\'s processed.');
         return;
       }
+
+      if (!takeSticker(message, lastPrompt)) return;
 
       requestQueue.push({ userId, channel: message.channel, prompt: lastPrompt });
       pendingUsers.add(userId);
