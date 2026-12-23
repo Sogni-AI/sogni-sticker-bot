@@ -17,8 +17,12 @@ const {
   createDailyLimiter,
   runWithSoftTimeout,
   sanitizeImageExtension,
+  clip,
   safeUnlink,
 } = require('./lib/botGuards');
+
+// A bot can send up to 2000 characters in a message; some people can send 4000.
+const MAX_REPEATED_PROMPT = 1800;
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 
@@ -318,7 +322,7 @@ function attachEventListeners(client) {
         const positionInQueue = requestQueue.findIndex((req) => req.userId === userId) + 1;
         message.channel.send(`Your request is queued. You are number ${positionInQueue} in the queue.`);
       } else {
-        message.channel.send(`Generating images for: ${rawPrompt}`);
+        message.channel.send(`Generating images for: ${clip(rawPrompt, MAX_REPEATED_PROMPT)}`);
       }
 
       processNextRequest(sogniRef);
@@ -371,7 +375,7 @@ function attachEventListeners(client) {
           `You have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`
         );
       } else {
-        message.channel.send(`Generating 5 second video for: ${prompt}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`);
+        message.channel.send(`Generating 5 second video for: ${clip(prompt, MAX_REPEATED_PROMPT)}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`);
       }
 
       processNextRequest(sogniRef);
@@ -398,7 +402,7 @@ function attachEventListeners(client) {
         const positionInQueue = requestQueue.findIndex((req) => req.userId === userId) + 1;
         message.channel.send(`Your repeat request is queued. You are number ${positionInQueue} in the queue.`);
       } else {
-        message.channel.send(`Generating images for: ${lastPrompt} [repeat]`);
+        message.channel.send(`Generating images for: ${clip(lastPrompt, MAX_REPEATED_PROMPT)} [repeat]`);
       }
 
       processNextRequest(sogniRef);

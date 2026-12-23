@@ -177,3 +177,15 @@ test('a photo that arrives while a video is being made waits for the next prompt
   await until(() => bot.renders().length === 0, 'both photos to go');
   assert.deepEqual(bot.sogni.projects.slice(from).map(({ params }) => params.positivePrompt), ['make me smile', 'make me wave']);
 });
+
+test('repeats a prompt of any length within what Telegram takes', async () => {
+  const prompt = 'cat '.repeat(1020).trim();
+  bot.send({ user: 15, text: `!generate ${prompt}` });
+  await bot.saw(15, 'Here you go!');
+  bot.send({ user: 15, text: `!video ${prompt}` });
+  await bot.saw(15, 'Here is your video!');
+  const repeated = bot.texts(15).filter((text) => text.includes('cat cat'));
+  assert.equal(repeated.length, 2);
+  assert.ok(repeated.every((text) => text.length <= 4096));
+  assert.deepEqual(bot.sogni.projects.slice(-2).map(({ params }) => params.positivePrompt), [prompt, prompt]);
+});

@@ -77,3 +77,17 @@ test('asks for a smaller image when one is over 100 MB', async () => {
   await bot.saw('f', 'That image is too large. Please send one of up to 100 MB.');
   assert.deepEqual(bot.renders(), []);
 });
+
+test('repeats a prompt of any length within what Discord takes', async () => {
+  const prompt = 'cat '.repeat(990).trim();
+  bot.send({ user: 'g', text: `!generate ${prompt}` });
+  await bot.saw('g', 'Here you go!');
+  bot.send({ user: 'g', text: '!repeat' });
+  await bot.saw('g', 'Here you go!', 2);
+  bot.send({ user: 'g', text: `!video ${prompt}` });
+  await bot.saw('g', 'Here is your video!');
+  const repeated = bot.texts('g').filter((text) => text.includes('cat cat'));
+  assert.equal(repeated.length, 3);
+  assert.ok(repeated.every((text) => text.length <= 2000));
+  assert.ok(bot.sogni.projects.slice(-3).every(({ params }) => params.positivePrompt === prompt));
+});

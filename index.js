@@ -3,6 +3,13 @@ const fs = require('fs');
 const express = require('express');
 const { SogniClientWrapper, ClientEvent } = require('@sogni-ai/sogni-intelligence-client');
 const { backoffDelay, sogniStatus, sogniRetryAfterMs } = require('./lib/backoff');
+const { describeError } = require('./lib/botGuards');
+
+// Most replies are not waited for. One that cannot be delivered (the user blocked the bot, no
+// rights in a channel) is no reason to end the process for everybody else.
+process.on('unhandledRejection', (error) => {
+  console.error('Unhandled rejection:', describeError(error));
+});
 
 // Express app setup
 const app = express();

@@ -20,8 +20,12 @@ const {
   escapeRegExp,
   validatePromptWordLists,
   clampBatchSize,
+  clip,
   safeUnlink,
 } = require('./lib/botGuards');
+
+// Telegram takes up to 4096 characters in a message.
+const MAX_REPEATED_PROMPT = 3900;
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 const CHANNEL_CONFIG_PATH = path.join(DATA_DIR, 'channelConfig.json');
@@ -617,7 +621,7 @@ const startTelegramBot = (sogni) => {
         // Start processing immediately
         bot.sendMessage(
           chatId,
-          `Generating 5 second video for: ${userPrompt}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`,
+          `Generating 5 second video for: ${clip(userPrompt, MAX_REPEATED_PROMPT)}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`,
           messageOptions
         );
         processNextVideo();
@@ -777,7 +781,7 @@ async function handleGenerationRequest(msg, rawPrompt, { isRepeat = false } = {}
 
   bot.sendMessage(
     chatId,
-    `Generating stickers for: ${rawPrompt}${isRepeat ? ' [repeat]' : ''}`,
+    `Generating stickers for: ${clip(rawPrompt, MAX_REPEATED_PROMPT)}${isRepeat ? ' [repeat]' : ''}`,
     messageOptions
   );
 
