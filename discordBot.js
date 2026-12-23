@@ -18,6 +18,7 @@ const {
   runWithSoftTimeout,
   sanitizeImageExtension,
   clip,
+  describeError,
   safeUnlink,
 } = require('./lib/botGuards');
 
@@ -475,7 +476,7 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       );
     }
   } catch (error) {
-    console.error('Error handling image attachment:', error);
+    console.error('Error handling image attachment:', describeError(error));
     message.channel.send('❌ Failed to process your image. Please try again.');
   }
 }
@@ -672,7 +673,7 @@ async function processNextRequest(sogni) {
       channel.send('Your request took too long (over 60 seconds) and was canceled. Please try again.');
     },
     onError: (error) => {
-      console.error('Error processing request:', error);
+      console.error('Error processing request:', describeError(error));
       if (error && error.message && error.message.includes('Insufficient funds')) {
         channel.send('Sorry, the bot is out of funds. Please request a top-up!');
       } else {
@@ -711,7 +712,7 @@ async function processImage(sogni, imageItem, channel, idx) {
         bgRemovedFilePath = bgResult.filePath;
         sourceForPng = bgRemovedFilePath;
       } catch (error) {
-        console.error('Error removing background:', error);
+        console.error('Error removing background:', describeError(error));
         channel.send('An error occurred while removing the background from an image. Skipping this one.');
         return;
       }
@@ -726,7 +727,7 @@ async function processImage(sogni, imageItem, channel, idx) {
     // Send the attachment
     await channel.send({ files: [attachment] });
   } catch (err) {
-    console.error('Error processing image:', err);
+    console.error('Error processing image:', describeError(err));
     channel.send('Error occurred while processing an image. Skipping...');
   } finally {
     await Promise.all([safeUnlink(filePath), safeUnlink(bgRemovedFilePath)]);
@@ -831,7 +832,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       channel.send('Your video request took too long (over 6 minutes) and was canceled. Please try again.');
     },
     onError: (error) => {
-      console.error('Error performing video generation:', error);
+      console.error('Error performing video generation:', describeError(error));
       if (error && error.message && error.message.includes('Insufficient funds')) {
         channel.send('Sorry, the bot is out of funds for video generation. Please request a top-up!');
       } else {

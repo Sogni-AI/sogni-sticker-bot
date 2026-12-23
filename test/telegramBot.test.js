@@ -1,6 +1,7 @@
 const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { format } = require('node:util');
 const { startTelegram, until } = require('./support/bots');
 
 let bot;
@@ -188,4 +189,42 @@ test('repeats a prompt of any length within what Telegram takes', async () => {
   assert.equal(repeated.length, 2);
   assert.ok(repeated.every((text) => text.length <= 4096));
   assert.deepEqual(bot.sogni.projects.slice(-2).map(({ params }) => params.positivePrompt), [prompt, prompt]);
+});
+
+test('logs a failed request in a few lines', async (t) => {
+  const logged = [];
+  for (const level of ['log', 'warn', 'error']) t.mock.method(console, level, (...args) => logged.push(format(...args)));
+  t.after(() => {
+    bot.telegram.respond = null;
+  });
+  const refuse = (match) => {
+    bot.telegram.respond = (req, res) => {
+      if (!req.url.includes(match)) return false;
+      res.statusCode = 403;
+      res.end(JSON.stringify({ ok: false, error_code: 403, description: 'Forbidden: bot was blocked by the user' }));
+      return true;
+    };
+  };
+
+  refuse('getFile');
+  bot.send({ user: 16, photo: 'refused' });
+  await bot.saw(16, 'Failed to process your image');
+  refuse('/file/');
+  bot.send({ user: 16, photo: 'gone' });
+  await bot.saw(16, 'Failed to process your image', 2);
+  refuse('getChatMember');
+  bot.send({ user: 16, chat: -300, text: '/clearwhitelist' });
+  await bot.saw(-300, 'You are not allowed');
+  refuse('sendSticker');
+  bot.send({ user: 16, text: '!generate happy cat (1)' });
+  await bot.saw(16, 'Image #1 took too long or failed');
+  refuse('sendVideo');
+  bot.send({ user: 16, text: '!video happy cat' });
+  await bot.saw(16, 'An error occurred during video generation');
+
+  const output = logged.join('\n');
+  assert.equal(output.match(/403 Forbidden: bot was blocked by the user/g).length, 4);
+  assert.match(output, /Request failed with status code 403/);
+  assert.ok(logged.every((entry) => entry.split('\n').length < 30));
+  assert.ok(!output.includes(new URL(bot.url).host));
 });

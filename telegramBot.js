@@ -21,6 +21,7 @@ const {
   validatePromptWordLists,
   clampBatchSize,
   clip,
+  describeError,
   safeUnlink,
 } = require('./lib/botGuards');
 
@@ -205,7 +206,7 @@ async function isChannelAdmin(chatId, userId) {
     const member = await bot.getChatMember(chatId, userId);
     return member.status === 'administrator' || member.status === 'creator';
   } catch (err) {
-    console.error('Error checking admin status:', err);
+    console.error('Error checking admin status:', describeError(err));
     return false;
   }
 }
@@ -802,7 +803,7 @@ async function handleGenerationRequest(msg, rawPrompt, { isRepeat = false } = {}
       );
     },
     onError: (err) => {
-      console.error('Error while processing generation request:', err);
+      console.error('Error while processing generation request:', describeError(err));
       bot.sendMessage(
         chatId,
         'Sorry, your sticker request encountered an error. Please try again.',
@@ -884,7 +885,7 @@ async function handlePhotoMessage(msg) {
     );
 
   } catch (error) {
-    console.error('Error handling photo message:', error);
+    console.error('Error handling photo message:', describeError(error));
     await bot.sendMessage(
       chatId,
       '❌ Failed to process your image. Please try again.',
@@ -1007,7 +1008,7 @@ async function handleVideoRequest(msg, prompt, imagePath = null, onQueueRelease 
       bot.sendMessage(chatId, 'Sorry, your video request took too long. Please try again.', messageOptions);
     },
     onError: (err) => {
-      console.error('Error while processing video request:', err);
+      console.error('Error while processing video request:', describeError(err));
       let errorMessage = 'Sorry, your video request encountered an error. Please try again.';
       if (err && (err.code || err.message)) {
         const errorDetail = err.message || JSON.stringify(err);
@@ -1082,7 +1083,7 @@ async function performGenerationAndSendStickers(
           }),
         ]);
       } catch (error) {
-        console.error(`Error or timeout during image #${i + 1}:`, error);
+        console.error(`Error or timeout during image #${i + 1}:`, describeError(error));
         if (!state.isTimedOut()) {
           bot.sendMessage(
             chatId,
@@ -1139,7 +1140,7 @@ async function performGenerationAndSendStickers(
       return;
     }
 
-    console.error('Error performing generation:', error);
+    console.error('Error performing generation:', describeError(error));
     bot.sendMessage(chatId, 'An error occurred during generation. Please try again later.', messageOptions);
   }
 }
@@ -1303,7 +1304,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath, st
       return;
     }
 
-    console.error('Error performing video generation:', error);
+    console.error('Error performing video generation:', describeError(error));
     bot.sendMessage(chatId, 'An error occurred during video generation. Please try again later.', messageOptions);
   } finally {
     await safeUnlink(videoFilePath);
