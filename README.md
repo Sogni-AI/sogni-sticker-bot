@@ -124,6 +124,8 @@ That’s it! The bot should connect to both Telegram and Discord if you provided
 
 - **Repeat**: Use `!repeat` to generate more images based on your **previous** prompt, if you want more variations.
 
+- **Daily Allowance**: Each person can make 1,000 stickers a day, of which 10 with Seedream or GPT Image, and 10 videos. All of it runs on the bot's own Sogni account. To change the numbers, edit `lib/stickerLimits.js` and `MAX_VIDEOS_PER_DAY`.
+
 **Admins** in Telegram can use slash commands to manage whitelists and blacklists, e.g.:
 - `/addwhitelist cat,dog`  
 - `/addblacklist spam,scam`  

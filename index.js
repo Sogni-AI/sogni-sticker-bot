@@ -3,6 +3,13 @@ const fs = require('fs');
 const express = require('express');
 const { SogniClientWrapper, ClientEvent } = require('@sogni-ai/sogni-intelligence-client');
 const { backoffDelay, sogniStatus, sogniRetryAfterMs } = require('./lib/backoff');
+const { describeError } = require('./lib/botGuards');
+
+// Most replies are not waited for. One that cannot be delivered (the user blocked the bot, no
+// rights in a channel) is no reason to end the process for everybody else.
+process.on('unhandledRejection', (error) => {
+  console.error('Unhandled rejection:', describeError(error));
+});
 
 // Express app setup
 const app = express();
@@ -90,7 +97,7 @@ async function createSogniClient() {
     });
 
     sogni.on(ClientEvent.ERROR, (error) => {
-      console.error('Sogni client error:', error);
+      console.error('Sogni client error:', describeError(error));
     });
 
     await sogni.connect();
@@ -99,7 +106,7 @@ async function createSogniClient() {
 
     return sogni;
   } catch (error) {
-    console.error('Error initializing Sogni API client:', error);
+    console.error('Error initializing Sogni API client:', describeError(error));
     // Never leave a half-connected client behind to reconnect on its own.
     try {
       await sogni?.disconnect();
@@ -131,7 +138,7 @@ connectSogni()
     });
   })
   .catch((err) => {
-    console.error('Could not start up fully due to Sogni initialization error:', err);
+    console.error('Could not start up fully due to Sogni initialization error:', describeError(err));
     console.error('Exiting in 5 seconds...');
     setTimeout(() => process.exit(1), 5000);
   });

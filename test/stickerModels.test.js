@@ -163,6 +163,8 @@ test('shouldFallbackToFlux triggers on unavailable workers/timeout/model errors 
   assert.equal(shouldFallbackToFlux('seedream', new Error('No workers available')), false);
 });
 
+const finishedProject = (id, urls) => ({ project: { id, waitForCompletion: async () => urls } });
+
 test('generateStickerBatch falls back from default Ming to Flux on worker failure and requests only remaining count on NSFW retry', async () => {
   const calls = [];
   const fakeSogni = {
@@ -173,13 +175,10 @@ test('generateStickerBatch falls back from default Ming to Flux on worker failur
       }
       if (calls.length === 2) {
         // Return 2 out of 5 images (3 removed by NSFW)
-        return { project: { id: 'p-flux-1' }, imageUrls: ['https://cdn/1.png', 'https://cdn/2.png'] };
+        return finishedProject('p-flux-1', ['https://cdn/1.png', 'https://cdn/2.png']);
       }
       // Second attempt should only ask for the remaining 3!
-      return {
-        project: { id: 'p-flux-2' },
-        imageUrls: ['https://cdn/3.png', 'https://cdn/4.png', 'https://cdn/5.png'],
-      };
+      return finishedProject('p-flux-2', ['https://cdn/3.png', 'https://cdn/4.png', 'https://cdn/5.png']);
     },
   };
 
@@ -189,6 +188,7 @@ test('generateStickerBatch falls back from default Ming to Flux on worker failur
     batchSize: 5,
     modelKey: 'ming',
     explicitFlag: false,
+    signal: new AbortController().signal,
     onFallback: () => {
       fallbackTriggered = true;
     },
@@ -222,6 +222,7 @@ test('generateStickerBatch does NOT fall back on Insufficient funds', async () =
       prompt: 'happy cat',
       batchSize: 1,
       modelKey: 'ming',
+      signal: new AbortController().signal,
     }),
     /Insufficient funds/
   );

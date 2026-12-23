@@ -4,18 +4,26 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
+const runProject = require('./lib/sogniProject');
+const { renderPath, removeLeftoverPhotos, storePhoto, releasePhoto } = require('./lib/renderFiles');
 const { convertToStickerPngBuffer } = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
   generateStickerBatch,
   removeBackgroundForSticker,
 } = require('./lib/stickerModels');
+const { takeStickers } = require('./lib/stickerLimits');
 const {
-  createVideoRateLimiter,
+  createDailyLimiter,
   runWithSoftTimeout,
   sanitizeImageExtension,
+  clip,
+  describeError,
   safeUnlink,
 } = require('./lib/botGuards');
+
+// A bot can send up to 2000 characters in a message; some people can send 4000.
+const MAX_REPEATED_PROMPT = 1800;
 
 const DATA_DIR = process.env.SOGNI_BOT_DATA_DIR || process.cwd();
 
@@ -29,9 +37,11 @@ const token = process.env.DISCORD_BOT_TOKEN;
 // Video rate limiting (keyed by immutable Discord user ID)
 const VIDEO_RATE_LIMIT_PATH = path.join(DATA_DIR, 'videoRateLimitDiscord.json');
 const MAX_VIDEOS_PER_DAY = 10;
-const videoRateLimiter = createVideoRateLimiter({
+// Room for any photo of a phone or camera. Discord itself takes files of up to 500 MB.
+const MAX_PHOTO_MB = 100;
+const videoRateLimiter = createDailyLimiter({
   filePath: VIDEO_RATE_LIMIT_PATH,
-  maxVideosPerDay: MAX_VIDEOS_PER_DAY,
+  maxPerDay: MAX_VIDEOS_PER_DAY,
   logPrefix: 'Discord Video Counter',
 });
 
@@ -41,6 +51,14 @@ function checkVideoRateLimit(userKey) {
 
 function incrementVideoCount(userKey, displayLabel) {
   return videoRateLimiter.increment(userKey, displayLabel);
+}
+
+/** Count one sticker for the author, or tell them that today's allowance is used up. */
+function takeSticker(message, rawPrompt) {
+  const { id, username } = message.author;
+  const { granted, notice } = takeStickers(`discord:${id}`, username || `user_${id}`, parseStickerPrompt(rawPrompt).modelKey, 1);
+  if (notice) message.channel.send(notice);
+  return granted > 0;
 }
 
 /**
@@ -292,6 +310,8 @@ function attachEventListeners(client) {
         return;
       }
 
+      if (!takeSticker(message, rawPrompt)) return;
+
       // Save last prompt (including any opt-in model flags) for this user
       lastPromptByUser[userId] = rawPrompt;
 
@@ -303,7 +323,7 @@ function attachEventListeners(client) {
         const positionInQueue = requestQueue.findIndex((req) => req.userId === userId) + 1;
         message.channel.send(`Your request is queued. You are number ${positionInQueue} in the queue.`);
       } else {
-        message.channel.send(`Generating images for: ${rawPrompt}`);
+        message.channel.send(`Generating images for: ${clip(rawPrompt, MAX_REPEATED_PROMPT)}`);
       }
 
       processNextRequest(sogniRef);
@@ -356,7 +376,7 @@ function attachEventListeners(client) {
           `You have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`
         );
       } else {
-        message.channel.send(`Generating 5 second video for: ${prompt}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`);
+        message.channel.send(`Generating 5 second video for: ${clip(prompt, MAX_REPEATED_PROMPT)}\n(This can take up to 5 minutes)\n\nYou have ${remainingAfter} video${remainingAfter === 1 ? '' : 's'} left today!`);
       }
 
       processNextRequest(sogniRef);
@@ -374,6 +394,8 @@ function attachEventListeners(client) {
         return;
       }
 
+      if (!takeSticker(message, lastPrompt)) return;
+
       requestQueue.push({ userId, channel: message.channel, prompt: lastPrompt });
       pendingUsers.add(userId);
 
@@ -381,7 +403,7 @@ function attachEventListeners(client) {
         const positionInQueue = requestQueue.findIndex((req) => req.userId === userId) + 1;
         message.channel.send(`Your repeat request is queued. You are number ${positionInQueue} in the queue.`);
       } else {
-        message.channel.send(`Generating images for: ${lastPrompt} [repeat]`);
+        message.channel.send(`Generating images for: ${clip(lastPrompt, MAX_REPEATED_PROMPT)} [repeat]`);
       }
 
       processNextRequest(sogniRef);
@@ -412,15 +434,14 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       return;
     }
 
-    // Download the image
-    const timestamp = Date.now();
-    const ext = sanitizeImageExtension(imageAttachment.name);
-    const filePath = path.join(__dirname, 'renders', `discord_img2vid_${timestamp}.${ext}`);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    if (imageAttachment.size > MAX_PHOTO_MB * 1024 * 1024) {
+      message.channel.send(`📷 That image is too large. Please send one of up to ${MAX_PHOTO_MB} MB.`);
+      return;
+    }
 
-    const response = await fetch(imageAttachment.url);
-    const buffer = await response.arrayBuffer();
-    fs.writeFileSync(filePath, Buffer.from(buffer));
+    // Download the image
+    const filePath = renderPath('discord_img2vid', sanitizeImageExtension(imageAttachment.name));
+    await saveFile(filePath, imageAttachment.url);
 
     console.log(`Downloaded image to ${filePath} for user ${userId}`);
 
@@ -431,22 +452,22 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       // Process immediately with caption as prompt
       console.log(`Image with caption received from user ${userId}: "${caption}"`);
 
-      userImageContext[userId] = {
+      storePhoto(userImageContext, userId, {
         filePath,
-        timestamp,
+        timestamp: Date.now(),
         channelId: message.channel.id,
         isProcessing: true
-      };
+      });
 
       await handleImageToVideoPrompt(message, userId, caption);
     } else {
       // Store context and wait for prompt
-      userImageContext[userId] = {
+      storePhoto(userImageContext, userId, {
         filePath,
-        timestamp,
+        timestamp: Date.now(),
         channelId: message.channel.id,
         isProcessing: false
-      };
+      });
 
       message.channel.send(
         '📷 Got your image! What kind of video would you like?\n\n' +
@@ -455,7 +476,7 @@ async function handleImageAttachment(message, imageAttachment, userId) {
       );
     }
   } catch (error) {
-    console.error('Error handling image attachment:', error);
+    console.error('Error handling image attachment:', describeError(error));
     message.channel.send('❌ Failed to process your image. Please try again.');
   }
 }
@@ -535,6 +556,7 @@ let contextCleanupTimer = null;
 //Start the Discord Bot
 function startDiscordBot(sogni) {
   sogniRef = sogni; // store reference for processNextRequest
+  removeLeftoverPhotos('discord_img2vid');
 
   if (!contextCleanupTimer) {
     const CONTEXT_TIMEOUT = 10 * 60 * 1000; // 10 minutes
@@ -604,7 +626,7 @@ async function processNextRequest(sogni) {
       modelKey,
       explicitFlag,
       maxNsfwRetries: 2,
-      isTimedOut: () => state.isTimedOut(),
+      signal: state.signal,
       onAttempt: ({ attempt }) => {
         if (attempt > 1) {
           channel.send(`**Attempt ${attempt}**: Generating...`);
@@ -651,7 +673,7 @@ async function processNextRequest(sogni) {
       channel.send('Your request took too long (over 60 seconds) and was canceled. Please try again.');
     },
     onError: (error) => {
-      console.error('Error processing request:', error);
+      console.error('Error processing request:', describeError(error));
       if (error && error.message && error.message.includes('Insufficient funds')) {
         channel.send('Sorry, the bot is out of funds. Please request a top-up!');
       } else {
@@ -676,7 +698,7 @@ async function processNextRequest(sogni) {
 async function processImage(sogni, imageItem, channel, idx) {
   const imageUrl = typeof imageItem === 'string' ? imageItem : imageItem.url;
   const nativeTransparent = typeof imageItem === 'object' && Boolean(imageItem.nativeTransparent);
-  const filePath = path.join(process.cwd(), 'renders', `discord_${Date.now()}_${idx + 1}.png`);
+  const filePath = renderPath('discord', 'png');
   let bgRemovedFilePath = null;
 
   try {
@@ -690,7 +712,7 @@ async function processImage(sogni, imageItem, channel, idx) {
         bgRemovedFilePath = bgResult.filePath;
         sourceForPng = bgRemovedFilePath;
       } catch (error) {
-        console.error('Error removing background:', error);
+        console.error('Error removing background:', describeError(error));
         channel.send('An error occurred while removing the background from an image. Skipping this one.');
         return;
       }
@@ -705,7 +727,7 @@ async function processImage(sogni, imageItem, channel, idx) {
     // Send the attachment
     await channel.send({ files: [attachment] });
   } catch (err) {
-    console.error('Error processing image:', err);
+    console.error('Error processing image:', describeError(err));
     channel.send('Error occurred while processing an image. Skipping...');
   } finally {
     await Promise.all([safeUnlink(filePath), safeUnlink(bgRemovedFilePath)]);
@@ -764,7 +786,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
 
       if (state.isTimedOut()) return;
-      const result = await sogni.createVideoProject(projectParams);
+      const result = await runProject((params) => sogni.createVideoProject(params), projectParams, state.signal);
       if (state.isTimedOut()) return;
 
       console.log(`Video project created: ${result.project.id}`);
@@ -773,7 +795,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
         : 'Video project created, waiting for completion...';
       channel.send(statusMessage);
 
-      const videos = result.videoUrls || [];
+      const videos = result.urls;
       console.log(`Video project ${result.project.id} completed. Received ${videos.length} video(s).`);
 
       if (videos.length === 0) {
@@ -783,7 +805,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
 
       // Download and send the video
       const videoUrl = videos[0];
-      videoFilePath = path.join(process.cwd(), 'renders', `discord_video_${Date.now()}.mp4`);
+      videoFilePath = renderPath('discord_video', 'mp4');
 
       await saveFile(videoFilePath, videoUrl);
       if (state.isTimedOut()) return;
@@ -810,7 +832,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       channel.send('Your video request took too long (over 6 minutes) and was canceled. Please try again.');
     },
     onError: (error) => {
-      console.error('Error performing video generation:', error);
+      console.error('Error performing video generation:', describeError(error));
       if (error && error.message && error.message.includes('Insufficient funds')) {
         channel.send('Sorry, the bot is out of funds for video generation. Please request a top-up!');
       } else {
@@ -818,14 +840,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
     },
     onSettled: () => {
-      // Clean up image context and temporary reference image if this was an image-to-video request
-      if (imagePath) {
-        safeUnlink(imagePath);
-        if (userImageContext[userId]) {
-          delete userImageContext[userId];
-          console.log(`Cleaned up image context for user ${userId}`);
-        }
-      }
+      if (imagePath) releasePhoto(userImageContext, userId, imagePath);
 
       pendingUsers.delete(userId);
       isProcessing = false;

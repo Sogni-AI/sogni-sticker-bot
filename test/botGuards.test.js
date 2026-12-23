@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
-  createVideoRateLimiter,
+  createDailyLimiter,
   runWithSoftTimeout,
   sanitizeImageExtension,
   escapeRegExp,
@@ -17,9 +17,9 @@ test('video rate limiter enforces daily cap by immutable key regardless of displ
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sticker-bot-rl-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const limiter = createVideoRateLimiter({
+  const limiter = createDailyLimiter({
     filePath: path.join(dir, 'limits.json'),
-    maxVideosPerDay: 2,
+    maxPerDay: 2,
     nowFn: () => new Date('2026-12-22T12:00:00Z'),
   });
 
