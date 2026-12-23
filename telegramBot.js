@@ -206,14 +206,24 @@ async function isChannelAdmin(chatId, userId) {
 }
 
 /**
- * Validates message text against this channel’s whitelist & blacklist.
- * Returns an object with:
- *   isValid: boolean
- *   hasBlacklistedWords: boolean
- *   missingWhitelistWords: array of all required whitelist words if none were found
+ * Check a prompt against the word lists of the group it is used in, and tell the user when it
+ * does not pass. Private chats have no word lists.
  */
-function validateMessage(channelId, messageText) {
-  return validatePromptWordLists(channelConfig[channelId], messageText);
+function passesWordLists(msg, prompt) {
+  if (msg.chat.type !== 'supergroup' && msg.chat.type !== 'group') return true;
+
+  const chatId = msg.chat.id;
+  const { isValid, hasBlacklistedWords, missingWhitelistWords } = validatePromptWordLists(channelConfig[chatId], prompt);
+  if (isValid) return true;
+
+  bot.sendMessage(
+    chatId,
+    hasBlacklistedWords
+      ? `You can't use blacklisted words in your prompt. Please try again.`
+      : `You must include at least one of the following whitelisted words: ${missingWhitelistWords.join(', ')}.`,
+    getThreadMessageOptions(msg)
+  );
+  return false;
 }
 
 /**
@@ -496,8 +506,9 @@ const startTelegramBot = (sogni) => {
 
     const messageOptions = getThreadMessageOptions(msg);
 
-    // 2) Check if user has pending image context and is sending a text prompt
-    if (userImageContext[userId] && !userImageContext[userId].isProcessing) {
+    // 2) A photo waits for its prompt in the chat it was sent in, not in any other
+    const photo = userImageContext[userId];
+    if (photo && !photo.isProcessing && photo.chatId === chatId) {
       // User sent text after uploading an image - use it as the video prompt
       await handleImageToVideoRequest(msg);
       return;
@@ -536,6 +547,7 @@ const startTelegramBot = (sogni) => {
         bot.sendMessage(chatId, 'No last prompt found. Please use "!imagine <prompt>" first.', messageOptions);
         return;
       }
+      if (!passesWordLists(msg, lastPrompt)) return;
 
       handleGenerationRequest(msg, lastPrompt, { isRepeat: true });
       return;
@@ -543,22 +555,7 @@ const startTelegramBot = (sogni) => {
 
     // 5) Generate command: "!generate" or "!imagine"
     if (userMessage.startsWith('!generate') || userMessage.startsWith('!imagine')) {
-      // If we are in a group / supergroup, check whitelist/blacklist
-      if (msg.chat.type === 'supergroup' || msg.chat.type === 'group') {
-        const { isValid, hasBlacklistedWords, missingWhitelistWords } = validateMessage(chatId, userMessage);
-        if (!isValid) {
-          if (hasBlacklistedWords) {
-            bot.sendMessage(chatId, `You can't use blacklisted words in your prompt. Please try again.`, messageOptions);
-          } else if (missingWhitelistWords.length > 0) {
-            bot.sendMessage(
-              chatId,
-              `You must include at least one of the following whitelisted words: ${missingWhitelistWords.join(', ')}.`,
-              messageOptions
-            );
-          }
-          return;
-        }
-      }
+      if (!passesWordLists(msg, userMessage)) return;
 
       // Strip out the leading "!generate" or "!imagine" and get the prompt
       let userPrompt = msg.text.replace(/^!(generate|imagine)\b\s*/i, '').trim();
@@ -578,22 +575,7 @@ const startTelegramBot = (sogni) => {
         return;
       }
 
-      // If we are in a group / supergroup, check whitelist/blacklist
-      if (msg.chat.type === 'supergroup' || msg.chat.type === 'group') {
-        const { isValid, hasBlacklistedWords, missingWhitelistWords } = validateMessage(chatId, userMessage);
-        if (!isValid) {
-          if (hasBlacklistedWords) {
-            bot.sendMessage(chatId, `You can't use blacklisted words in your prompt. Please try again.`, messageOptions);
-          } else if (missingWhitelistWords.length > 0) {
-            bot.sendMessage(
-              chatId,
-              `You must include at least one of the following whitelisted words: ${missingWhitelistWords.join(', ')}.`,
-              messageOptions
-            );
-          }
-          return;
-        }
-      }
+      if (!passesWordLists(msg, userMessage)) return;
 
       // Strip out the leading "!video" and get the prompt
       let userPrompt = msg.text.replace(/^!video\b\s*/i, '').trim();
