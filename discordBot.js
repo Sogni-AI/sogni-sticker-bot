@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
+const runProject = require('./lib/sogniProject');
 const { convertToStickerPngBuffer } = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
@@ -617,7 +618,7 @@ async function processNextRequest(sogni) {
       modelKey,
       explicitFlag,
       maxNsfwRetries: 2,
-      isTimedOut: () => state.isTimedOut(),
+      signal: state.signal,
       onAttempt: ({ attempt }) => {
         if (attempt > 1) {
           channel.send(`**Attempt ${attempt}**: Generating...`);
@@ -777,7 +778,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
 
       if (state.isTimedOut()) return;
-      const result = await sogni.createVideoProject(projectParams);
+      const result = await runProject((params) => sogni.createVideoProject(params), projectParams, state.signal);
       if (state.isTimedOut()) return;
 
       console.log(`Video project created: ${result.project.id}`);
@@ -786,7 +787,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
         : 'Video project created, waiting for completion...';
       channel.send(statusMessage);
 
-      const videos = result.videoUrls || [];
+      const videos = result.urls;
       console.log(`Video project ${result.project.id} completed. Received ${videos.length} video(s).`);
 
       if (videos.length === 0) {

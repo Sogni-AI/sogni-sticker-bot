@@ -42,6 +42,25 @@ test('saveFile rejects on HTTP error without leaving a partial file behind', asy
   assert.equal(fs.existsSync(target), false);
 });
 
+test('saveFile gives up on a download that stops halfway', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'sogni-savefile-stall-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Length': '10000' });
+    res.write(Buffer.alloc(256, 0x41));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const target = path.join(dir, 'stalled.png');
+  await assert.rejects(saveFile(target, `http://127.0.0.1:${server.address().port}/stalled.png`, 200));
+  assert.equal(fs.existsSync(target), false);
+});
+
 test('saveFile unlinks partial file when response stream aborts mid-transfer', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'sogni-savefile-stream-err-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

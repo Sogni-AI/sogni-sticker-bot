@@ -1,6 +1,6 @@
 const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { startTelegram } = require('./support/bots');
+const { startTelegram, until } = require('./support/bots');
 
 let bot;
 before(async () => {
@@ -44,4 +44,41 @@ test('gives each person ten vendor stickers a day and keeps the standard model g
     ['ming_image_02_design_int8_convrot', 3],
     ['gpt-image-2.6-flare', 1],
   ]);
+});
+
+test('cancels stickers and videos that take too long, and then takes the next request', async (t) => {
+  bot.sogni.state.hold = true;
+  t.after(() => {
+    bot.sogni.state.hold = false;
+  });
+  const from = bot.sogni.projects.length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  bot.send({ user: 4, text: '!generate slow cat' });
+  bot.send({ user: 5, text: '!video slow cat' });
+  await until(() => bot.sogni.projects.length === from + 2, 'both projects');
+  t.mock.timers.tick(120000);
+  await bot.saw(4, 'took too long and was canceled');
+  t.mock.timers.tick(240000);
+  await bot.saw(5, 'took too long');
+  assert.deepEqual(bot.sogni.projects.slice(from).map((project) => project.cancelled), [true, true]);
+  t.mock.timers.reset();
+
+  bot.sogni.state.hold = false;
+  bot.send({ user: 4, text: '!generate quick cat' });
+  await bot.saw(4, 'Here you go!');
+  bot.send({ user: 6, text: '!video quick cat' });
+  await bot.saw(6, 'Here is your video!');
+  assert.deepEqual(bot.texts(5).filter((text) => text.includes('error occurred')), []);
+});
+
+test('goes on to the next video when Telegram does not answer', async (t) => {
+  let unanswered = 0;
+  bot.telegram.respond = (req, res, method) => method === 'sendVideo' && unanswered++ === 0;
+  t.after(() => {
+    bot.telegram.respond = null;
+  });
+  bot.send({ user: 7, text: '!video first cat' });
+  bot.send({ user: 8, text: '!video second cat' });
+  await bot.saw(8, 'Here is your video!');
+  assert.equal(unanswered, 2);
 });

@@ -93,7 +93,9 @@ async function startTelegram() {
   let bot;
   replaceModule('node-telegram-bot-api', class extends TelegramBot {
     constructor(token, options) {
-      super(token, { ...options, polling: false, baseApiUrl: offline.url });
+      // A hundredth of the bot's own time limit, so that a test can wait for it.
+      const request = { ...options.request, timeout: options.request.timeout / 100 };
+      super(token, { ...options, request, polling: false, baseApiUrl: offline.url });
       bot = this;
     }
   });

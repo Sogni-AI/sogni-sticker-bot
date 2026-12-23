@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
+const runProject = require('./lib/sogniProject');
 const convertImageToSticker = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
@@ -159,6 +160,8 @@ if (!token) {
 let bot = new TelegramBot(token, {
   polling: true,
   request: {
+    // Without it, one call that gets no answer would hold up the queue behind it.
+    timeout: 2 * 60 * 1000,
     agentOptions: {
       keepAlive: true,
       family: 4,
@@ -1043,7 +1046,7 @@ async function performGenerationAndSendStickers(
   batchSize,
   msg,
   messageOptions,
-  { modelKey, explicitFlag = false, state = { isTimedOut: () => false } } = {}
+  { modelKey, explicitFlag, state }
 ) {
   const chatId = msg.chat.id;
 
@@ -1054,7 +1057,7 @@ async function performGenerationAndSendStickers(
       modelKey,
       explicitFlag,
       maxNsfwRetries: 2,
-      isTimedOut: () => state.isTimedOut(),
+      signal: state.signal,
       onAttempt: ({ attempt, projectId, modelKey: usedModel, receivedCount }) => {
         console.log(
           `Project created (attempt ${attempt}, model ${usedModel}): ${projectId} for prompt: "${prompt}". ` +
@@ -1212,7 +1215,7 @@ async function processSingleImage(imageItem, idx, chatId, threadOptions) {
 /**
  * Generate a video using Sogni API
  */
-async function performVideoGeneration(prompt, msg, messageOptions, imagePath = null, state = { isTimedOut: () => false }) {
+async function performVideoGeneration(prompt, msg, messageOptions, imagePath, state) {
   const chatId = msg.chat.id;
   let videoFilePath = null;
 
@@ -1264,7 +1267,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
       console.log('Using 512x512 for text-to-video (optimized for speed)');
     }
 
-    const result = await globalSogni.createVideoProject(projectParams);
+    const result = await runProject((params) => globalSogni.createVideoProject(params), projectParams, state.signal);
     if (state.isTimedOut()) return;
 
     console.log(`Video project created: ${result.project.id}`);
@@ -1273,7 +1276,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
       : 'Video project created, waiting for completion...';
     bot.sendMessage(chatId, statusMessage, messageOptions);
 
-    const videos = result.videoUrls || [];
+    const videos = result.urls;
     console.log(`Video project ${result.project.id} completed. Received ${videos.length} video(s).`);
 
     if (videos.length === 0) {
@@ -1298,6 +1301,8 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath = n
     }
 
   } catch (error) {
+    if (state.isTimedOut()) return;
+
     // Handle specific errors
     if (error && error.status === 401 && error.payload && error.payload.errorCode === 107) {
       console.error('Detected invalid token, restarting process in 5 seconds...');
