@@ -2,10 +2,10 @@
 const { Client, GatewayIntentBits, AttachmentBuilder } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
-const sharp = require('sharp');
 const saveFile = require('./lib/saveFile');
 const runProject = require('./lib/sogniProject');
 const { renderPath, removeLeftoverPhotos, storePhoto, releasePhoto } = require('./lib/renderFiles');
+const { readSize, resize } = require('./lib/openPhoto');
 const { convertToStickerPngBuffer } = require('./lib/convertImageToSticker');
 const {
   parseStickerPrompt,
@@ -73,7 +73,7 @@ async function processImageForVideo(imagePath) {
   const DIVISIBILITY_REQUIREMENT = 16; // Video dimensions must be divisible by 16
 
   // Get image metadata to determine original dimensions
-  const metadata = await sharp(imagePath).metadata();
+  const metadata = await readSize(imagePath);
   let originalWidth = metadata.width;
   let originalHeight = metadata.height;
 
@@ -124,12 +124,7 @@ async function processImageForVideo(imagePath) {
   console.log(`Processing image: ${originalWidth}x${originalHeight} → ${targetWidth}x${targetHeight} (optimized for speed, divisible by 16)`);
 
   // Always resize/process the image for consistency
-  const imageBuffer = await sharp(imagePath)
-    .resize(targetWidth, targetHeight, {
-      fit: 'inside',
-      withoutEnlargement: false
-    })
-    .toBuffer();
+  const imageBuffer = await resize(imagePath, targetWidth, targetHeight);
 
   return {
     buffer: imageBuffer,
