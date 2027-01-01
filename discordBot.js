@@ -139,15 +139,29 @@ let discordRetryCount = 0;
 const discordMaxRetries = 1000;
 const baseDelayMs = 1000; // 1 second initial delay
 const maxBackoffMs = 60000; // 60 second cap
+// Discord allows 1,000 logins a day. When it refuses the bot itself, retrying every minute uses
+// them up, and then the bot stays locked out for hours after the cause is fixed.
+const refusedBackoffMs = 15 * 60 * 1000;
 
-function exponentialReconnect(client) {
+/** How long to wait before the next login. */
+function loginBackoffMs(error) {
+  const message = String(error?.message);
+  if (message.includes('Used disallowed intents')) {
+    console.error('Discord refuses the bot: switch on "Message Content Intent" for it in the Discord Developer Portal (Bot page).');
+    return refusedBackoffMs;
+  }
+  if (message.includes('Not enough sessions remaining')) return refusedBackoffMs;
+  return Math.min(Math.pow(2, discordRetryCount) * baseDelayMs, maxBackoffMs);
+}
+
+function exponentialReconnect(client, error) {
   if (discordRetryCount >= discordMaxRetries) {
     console.error('Max Discord reconnect attempts reached. Exiting in 5s...');
     setTimeout(() => process.exit(1), 5000);
     return;
   }
 
-  const backoffTime = Math.min(Math.pow(2, discordRetryCount) * baseDelayMs, maxBackoffMs);
+  const backoffTime = loginBackoffMs(error);
   discordRetryCount++;
   console.warn(`Attempting to reconnect to Discord in ${backoffTime / 1000}s (attempt #${discordRetryCount})...`);
 
@@ -168,7 +182,7 @@ function exponentialReconnect(client) {
 
     newClient.login(token).catch((err) => {
       console.error('Error logging in to Discord on reconnect attempt:', err);
-      exponentialReconnect(newClient);
+      exponentialReconnect(newClient, err);
     });
   }, backoffTime);
 }
@@ -589,7 +603,7 @@ function startDiscordBot(sogni) {
   console.log('Logging in to Discord...');
   client.login(token).catch((err) => {
     console.error('Initial Discord login error:', err);
-    exponentialReconnect(client);
+    exponentialReconnect(client, err);
   });
 }
 
