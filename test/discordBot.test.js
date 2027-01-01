@@ -35,6 +35,24 @@ test('gives each person ten vendor stickers a day and keeps the standard model g
   assert.equal(bot.replies.filter((reply) => reply.files).length, 12);
 });
 
+test('waits for a sticker that is still in line', async (t) => {
+  let start;
+  bot.sogni.state.line = new Promise((resolve) => {
+    start = resolve;
+  });
+  const from = bot.sogni.projects.length;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  bot.send({ user: 'p', text: '!generate patient cat' });
+  await until(() => bot.sogni.projects.length === from + 1, 'the sticker project');
+  await new Promise(setImmediate);
+  t.mock.timers.tick(20 * 60 * 1000);
+  t.mock.timers.reset();
+  bot.sogni.state.line = null;
+  start();
+  await bot.saw('p', 'Here you go!');
+  assert.equal(bot.sogni.projects[from].cancelled, false);
+});
+
 test('cancels stickers and videos that take too long, and then takes the next request', async (t) => {
   bot.sogni.state.hold = new Promise(() => {});
   t.after(() => {
@@ -43,11 +61,11 @@ test('cancels stickers and videos that take too long, and then takes the next re
   const from = bot.sogni.projects.length;
   t.mock.timers.enable({ apis: ['setTimeout'] });
   bot.send({ user: 'c', text: '!generate slow cat' });
-  await until(() => bot.sogni.projects.length === from + 1, 'the sticker project');
+  await until(() => bot.sogni.projects[from]?.started, 'the sticker project');
   t.mock.timers.tick(60000);
   await bot.saw('c', 'over 60 seconds) and was canceled');
   bot.send({ user: 'd', text: '!video slow cat' });
-  await until(() => bot.sogni.projects.length === from + 2, 'the video project');
+  await until(() => bot.sogni.projects[from + 1]?.started, 'the video project');
   t.mock.timers.tick(360000);
   await bot.saw('d', 'over 6 minutes) and was canceled');
   assert.deepEqual(bot.sogni.projects.slice(from).map((project) => project.cancelled), [true, true]);

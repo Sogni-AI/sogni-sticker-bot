@@ -95,6 +95,38 @@ test('runWithSoftTimeout releases locks immediately on normal completion and cle
   assert.equal(settledCount, 1);
 });
 
+test('runWithSoftTimeout starts the clock when the work has a worker, and ends a wait of 30 minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const run = () => {
+    let state;
+    const done = runWithSoftTimeout({
+      timeoutMs: 60000,
+      workFn: (given) => {
+        state = given;
+        state.waiting();
+        return new Promise((_, reject) => state.signal.addEventListener('abort', () => reject(new Error('stopped'))));
+      },
+    });
+    return { done, state: () => state };
+  };
+
+  const taken = run();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(20 * 60 * 1000);
+  taken.state().started();
+  t.mock.timers.tick(59999);
+  assert.equal(taken.state().isTimedOut(), false);
+  t.mock.timers.tick(1);
+  assert.equal((await taken.done).timedOut, true);
+
+  const stuck = run();
+  await new Promise(setImmediate);
+  t.mock.timers.tick(30 * 60 * 1000 - 1);
+  assert.equal(stuck.state().isTimedOut(), false);
+  t.mock.timers.tick(1);
+  assert.equal((await stuck.done).timedOut, true);
+});
+
 test('sanitizeImageExtension strips traversal and unknown extensions', () => {
   assert.equal(sanitizeImageExtension('photo.PNG'), 'png');
   assert.equal(sanitizeImageExtension('pic.jpeg'), 'jpeg');

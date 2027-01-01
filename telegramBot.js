@@ -1040,6 +1040,7 @@ async function performGenerationAndSendStickers(
       explicitFlag,
       maxNsfwRetries: 2,
       signal: state.signal,
+      clock: state,
       onAttempt: ({ attempt, projectId, modelKey: usedModel, receivedCount }) => {
         console.log(
           `Project created (attempt ${attempt}, model ${usedModel}): ${projectId} for prompt: "${prompt}". ` +
@@ -1249,7 +1250,7 @@ async function performVideoGeneration(prompt, msg, messageOptions, imagePath, st
       console.log('Using 512x512 for text-to-video (optimized for speed)');
     }
 
-    const result = await runProject((params) => globalSogni.createVideoProject(params), projectParams, state.signal);
+    const result = await runProject((params) => globalSogni.createVideoProject(params), projectParams, state.signal, state);
     if (state.isTimedOut()) return;
 
     console.log(`Video project created: ${result.project.id}`);

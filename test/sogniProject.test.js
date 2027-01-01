@@ -28,6 +28,27 @@ test('returns the result links of a finished project and asks not to wait for th
   assert.equal(project.cancels, 0);
 });
 
+test('starts the time limit when every result has a worker', async () => {
+  const { project, settle } = runningProject();
+  let jobStarted;
+  project.on = (event, listener) => {
+    assert.equal(event, 'jobStarted');
+    jobStarted = listener;
+  };
+  const clock = [];
+  const run = runProject(async () => ({ project }), { numberOfMedia: 2 }, new AbortController().signal, {
+    waiting: () => clock.push('waiting'),
+    started: () => clock.push('started'),
+  });
+  await new Promise(setImmediate);
+  jobStarted();
+  assert.deepEqual(clock, ['waiting'], 'the second result is still in line');
+  jobStarted();
+  assert.deepEqual(clock, ['waiting', 'started']);
+  settle.resolve([]);
+  await run;
+});
+
 test('cancels the project when the wait is over, also when that happens while it is created', async () => {
   for (const early of [true, false]) {
     const { project } = runningProject(({ reject }) => reject({ code: 0, message: 'Project canceled' }));
