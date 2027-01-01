@@ -622,6 +622,7 @@ async function processNextRequest(sogni) {
       explicitFlag,
       maxNsfwRetries: 2,
       signal: state.signal,
+      clock: state,
       onAttempt: ({ attempt }) => {
         if (attempt > 1) {
           channel.send(`**Attempt ${attempt}**: Generating...`);
@@ -781,7 +782,7 @@ async function handleVideoRequest(sogni, channel, prompt, userId, imagePath = nu
       }
 
       if (state.isTimedOut()) return;
-      const result = await runProject((params) => sogni.createVideoProject(params), projectParams, state.signal);
+      const result = await runProject((params) => sogni.createVideoProject(params), projectParams, state.signal, state);
       if (state.isTimedOut()) return;
 
       console.log(`Video project created: ${result.project.id}`);

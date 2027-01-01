@@ -2,6 +2,7 @@
  * Runs the real bots offline. The Telegram library talks to a small local server, Discord gets a
  * stand-in client, and every render is a file from the same server.
  */
+const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -19,15 +20,18 @@ async function until(check, what) {
   throw new Error(`Timed out waiting for ${what}`);
 }
 
-/** Answers like SogniClientWrapper. New projects run until `state.hold` resolves, or they are cancelled. */
+/**
+ * Answers like SogniClientWrapper. New projects wait in line until `state.line` resolves, then run
+ * until `state.hold` resolves, or they are cancelled.
+ */
 function fakeSogni(mediaUrl) {
   const projects = [];
-  const state = { hold: null };
+  const state = { hold: null, line: null };
   const create = (resultKey) => async ({ waitForCompletion = true, ...params }) => {
     const project = { id: `project-${projects.length + 1}`, params, cancelled: false };
     const urls = Array.from({ length: params.numberOfMedia }, (_, i) => `${mediaUrl}/${project.id}-${i}.png`);
     const result = new Promise((resolve, reject) => {
-      Promise.resolve(state.hold).then(() => resolve(urls));
+      Promise.all([state.hold, state.line]).then(() => resolve(urls));
       project.cancel = async () => {
         project.cancelled = true;
         reject({ code: 0, message: 'Project canceled' });
@@ -35,6 +39,14 @@ function fakeSogni(mediaUrl) {
     });
     result.catch(() => {});
     project.waitForCompletion = () => result;
+    const line = Promise.resolve(state.line);
+    project.on = (event, listener) => {
+      assert.equal(event, 'jobStarted');
+      line.then(() => {
+        urls.forEach(() => listener());
+        project.started = true;
+      });
+    };
     projects.push(project);
     return waitForCompletion ? { project, [resultKey]: await result } : { project };
   };
